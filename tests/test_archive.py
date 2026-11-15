@@ -376,6 +376,62 @@ class ArchiveHistoryTests(unittest.TestCase):
         removal = self.remove_file(path)
         self.assertEqual(work.archive_history(self.root)['T-1234abcd']['commits'], [removal])
 
+    def test_incomparable_identical_tickets_with_divergent_sidecars_are_not_coalesced(self):
+        self.git('checkout', '-b', 'side')
+        for branch, note in (('side', 'Side log'), ('main', 'Main log')):
+            self.git('checkout', branch)
+            path = self.saved_file()
+            sidecar = work._sidecar_path(path, 'task', 'T-1234abcd')
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text(note + '\n')
+            self.git('add', '.work')
+            self.commit('Save supplementary history')
+            sidecar.unlink()
+            self.remove_file(path)
+        self.git('merge', '--no-ff', 'side', '-m', 'Merge deleted trees')
+        with self.assertRaisesRegex(ValueError, 'conflicting archive records'):
+            work.archive_history(self.root)
+        path = self.saved_file()
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text('Side log\nMain log\n')
+        self.git('add', '.work')
+        self.commit('Explicit descendant reconciliation')
+        sidecar.unlink()
+        removal = self.remove_file(path)
+        record = work.archive_history(self.root)['T-1234abcd']
+        self.assertEqual(record['history'], 'Side log\nMain log\n')
+        self.assertEqual(record['commits'], [removal])
+
+    def test_archive_sidecar_comes_from_exact_owned_path_at_parent_snapshot(self):
+        path = self.saved_file()
+        sidecar = work._sidecar_path(path, 'task', 'T-1234abcd')
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text('owned log\n')
+        spoof = self.root / '.work' / '.history' / '.T-1234abcd.history'
+        spoof.parent.mkdir()
+        spoof.write_text('unowned spoof\n')
+        self.git('add', '.work')
+        self.commit('Save owned log and unrelated ID-shaped file')
+        removal = self.remove_file(path)  # Sidecar deliberately remains live.
+        sidecar.write_text('later changed content\n')
+        self.git('add', '.work')
+        self.commit('Subsequent supplementary edit')
+        record = work.archive_history(self.root)['T-1234abcd']
+        self.assertEqual(record['history'], 'owned log\n')
+        self.assertEqual(record['commits'], [removal])
+
+    def test_unsafe_supplementary_sidecar_does_not_revoke_accepted_file_authority(self):
+        path = self.saved_file()
+        sidecar = work._sidecar_path(path, 'task', 'T-1234abcd')
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.symlink_to('/outside/not-history')
+        self.git('add', '.work')
+        self.commit('Unsafe supplementary symlink')
+        self.remove_file(path)
+        record = work.archive_history(self.root)['T-1234abcd']
+        self.assertEqual(record['content'], ticket())
+        self.assertIn('Nonregular', record['history_error'])
+
     def test_ordinary_deletion_rejects_duplicate_source_ids(self):
         first = self.saved_file()
         second = self.saved_file(path=path_for().replace('-example.md', '-duplicate.md'))
@@ -833,6 +889,10 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 index = (self.root / '.git/index').read_bytes() if (self.root / '.git/index').exists() else None
                 head = self.git('rev-parse', 'HEAD')
                 task_bytes = work.records(self.root)[task][0].read_bytes()
+                descendant_histories = {}
+                for iid in (epic, task):
+                    dp, dm, _ = work.records(self.root)[iid]
+                    descendant_histories[iid] = work._sidecar_path(dp, dm['kind'], iid).read_bytes()
                 self.run_work('check')
                 self.run_work('reopen', group, '--dry-run')
                 self.assertEqual(before, self.board_files())
@@ -844,6 +904,9 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 self.assertEqual(items[epic][0].parent.parent, items[group][0].parent / status)
                 self.assertEqual(items[epic][1]['status'], status)
                 self.assertEqual(items[task][0].read_bytes(), task_bytes)
+                for iid, history in descendant_histories.items():
+                    dp, dm, _ = items[iid]
+                    self.assertEqual(work._sidecar_path(dp, dm['kind'], iid).read_bytes(), history)
                 self.run_work('check')
 
     def test_reopen_backlog_child_repairs_archived_parent(self):
@@ -881,12 +944,33 @@ class ArchiveLifecycleTests(unittest.TestCase):
                 if tp != destination:
                     tp.rename(destination)
                 original = destination.read_bytes()
+                original_history = work._sidecar_path(destination, 'task', task).read_bytes()
                 self.run_work('check')
                 self.run_work('reopen', epic)
                 items = work.records(self.root)
                 self.assertEqual(items[task][0].parent, items[epic][0].parent / status)
                 self.assertEqual(items[task][0].read_bytes(), original)
+                self.assertEqual(work._sidecar_path(items[task][0], 'task', task).read_bytes(), original_history)
                 self.run_work('check')
+
+    def test_reopen_refuses_divergent_descendant_sidecar_before_ancestor_events(self):
+        epic = self.create('epic', 'Search')
+        task = self.create('task', 'Index', epic)
+        self.finish(task)
+        self.finish(epic)
+        self.archive(epic)
+        record = work.archive_history(self.root)[task]
+        em = work._archive_ticket(work.archive_history(self.root)[epic]['content'])[0]
+        epic_name = Path(work.archive_history(self.root)[epic]['path']).parent.name
+        destination = self.root / '.work/wip' / epic_name / 'backlog' / Path(record['path']).name
+        sidecar = work._sidecar_path(destination, 'task', task)
+        sidecar.parent.mkdir(parents=True)
+        sidecar.write_text('Unreconciled target log\n')
+        before = self.board_files()
+        for flags in (('--dry-run',), ()):
+            self.assertIn('Divergent history', self.run_work('reopen', task, *flags, ok=False))
+            self.assertEqual(self.board_files(), before)
+        self.assertEqual(em['status'], 'done')
 
     def test_restore_descendant_collision_preserves_existing_files(self):
         epic = self.create('epic', 'Search')

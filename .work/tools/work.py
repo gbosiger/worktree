@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,10 +23,244 @@ STATES = ('backlog', 'wip', 'review', 'implemented', 'done')
 COMPLETED = ('implemented', 'done')
 KINDS = {'group': 'G', 'epic': 'E', 'story': 'S', 'task': 'T'}
 ARCHIVE_HEADING = '## Completed tickets'
+HISTORY_HEADING = '## History'
+HISTORY_VERSION = 'v2'
+HISTORY_DIR = '.history'
+SIDECAR_SUFFIX = '.history'
+_SIDECAR_NAME_RE = re.compile(r'\.([GEST]-[0-9a-f]{8})\.history')
+
+COMMANDS = ('init', 'setup', 'install', 'completion', 'create', 'list', 'show', 'history', 'check', 'preflight',
+            'start', 'review', 'done', 'reopen', 'assign', 'depend', 'commit', 'merge')
+COMMAND_OPTIONS = {
+    'setup': ('--bin-dir', '--completion', '--disable-completion', '--completion-command'),
+    'install': (),
+    'completion': (),
+    'create': ('--parent',),
+    'list': ('--epic', '--all', '--status', '--ready'),
+    'show': (),
+    'history': (),
+    'check': (),
+    'preflight': ('--for',),
+    'start': ('--dry-run', '--setup-branch'),
+    'review': ('--dry-run',),
+    'done': ('--by', '--evidence', '--dry-run', '--from-wip'),
+    'reopen': ('--dry-run',),
+    'assign': ('--implementer', '--reviewer'),
+    'depend': ('--remove',),
+    'commit': ('-m', '--message', '--dry-run', '--recover', '--push'),
+    'merge': ('--dry-run', '--recover'),
+}
+ID_COMMANDS = {
+    'start': ('backlog', 'review'),
+    'review': ('wip',),
+    'done': ('review',),
+    'show': None,
+    'history': None,
+    'reopen': None,
+    'assign': ('backlog', 'wip', 'review'),
+    'depend': None,
+    'merge': None,
+    'commit': ('implemented',),
+}
+ID_KINDS = {
+    'create --parent': ('epic',),
+    'list --epic': ('epic',),
+    'merge': ('group', 'epic'),
+}
+VALUE_OPTIONS = {
+    '--root', '--parent', '--epic', '--status', '--for',
+    '--by', '--evidence', '--implementer', '--reviewer',
+    '-m', '--message', '--bin-dir', '--completion-command',
+}
 
 
 def fail(message):
     raise ValueError(message)
+
+
+def _history_timestamp(dt=None):
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    return dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+
+def history_event(event, old_status=None, new_status=None, note=None, timestamp=None):
+    """Return a single sidecar record line (TSV, six tab-separated fields).
+
+    Fields are <timestamp>, <version>, <event>, <from>, <to>, <note>. The
+    timestamp carries millisecond UTC precision and a `Z` suffix so lexicographic
+    order matches chronological order. Tabs and newlines in notes are neutralized
+    so the record stays single-line and unambiguous.
+    """
+    timestamp = timestamp or _history_timestamp()
+    from_ = old_status if old_status is not None else ''
+    to = new_status if new_status is not None else ''
+    if note:
+        note = note.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ')
+    else:
+        note = ''
+    return '\t'.join((timestamp, HISTORY_VERSION, event, from_, to, note))
+
+
+def _transition_event(old_status, new_status):
+    if old_status == 'backlog' and new_status == 'wip':
+        return 'started'
+    if old_status == 'wip' and new_status == 'review':
+        return 'reviewed'
+    if old_status in ('review', 'wip') and new_status == 'implemented':
+        return 'accepted'
+    if old_status == 'implemented' and new_status == 'done':
+        return 'committed'
+    if old_status == 'review' and new_status == 'wip':
+        return 'returned'
+    return 'reopened'
+
+
+def _sidecar_path(ticket_path, kind, identity):
+    """Return the sidecar path for a ticket, beside its owning container README.
+
+    Containers keep their own sidecar inside their directory; leaves keep theirs
+    inside their parent container's `.history/`. The directory never appears
+    inside a status folder, so it moves with its container, not with a leaf.
+    """
+    base = ticket_path.parent if kind in ('group', 'epic') else ticket_path.parent.parent
+    return base / HISTORY_DIR / f'.{identity}{SIDECAR_SUFFIX}'
+
+
+def _sidecar_path_id(path):
+    """Return a ticket ID for a valid sidecar filename, or None."""
+    match = _SIDECAR_NAME_RE.fullmatch(PurePosixPath(path).name)
+    return match[1] if match else None
+
+
+def _sidecar_lines(text):
+    """Return non-empty sidecar record lines in file order, verbatim."""
+    return [line for line in (text or '').splitlines() if line.strip()]
+
+
+def _render_sidecar_records(text):
+    """Render sidecar records as space-separated `<ts> <version> <event> ...` lines.
+
+    Structured records are rendered with `from`/`to`/`note` keywords when present;
+    legacy envelopes are decoded. This rendering is only a
+    human-readable view; the on-disk TSV remains the authoritative format.
+    """
+    result = []
+    for line in _sidecar_lines(text):
+        fields = line.split('\t')
+        if len(fields) == 6 and fields[2] == 'legacy':
+            result.extend(line for line in json.loads(fields[5]).splitlines()[1:] if line.strip())
+            continue
+        ts = fields[0] if fields else ''
+        version = fields[1] if len(fields) > 1 else ''
+        event = fields[2] if len(fields) > 2 else ''
+        from_ = fields[3] if len(fields) > 3 else ''
+        to = fields[4] if len(fields) > 4 else ''
+        note = fields[5] if len(fields) > 5 else ''
+        parts = []
+        if ts:
+            parts.append(ts)
+        if version:
+            parts.append(version)
+        parts.append(event)
+        if from_:
+            parts.extend(['from', from_])
+        if to:
+            parts.extend(['to', to])
+        if note:
+            parts.append(note)
+        result.append(' '.join(parts))
+    return result
+
+
+def sidecar_history_lines(root, identity):
+    """Return a ticket's recorded history as rendered event lines (empty if none)."""
+    path, meta, body = records(root)[identity]
+    sidecar = _sidecar_path(path, meta['kind'], identity)
+    _, text = _migrate_inline_to_sidecar(body, _read_sidecar(root, sidecar))
+    return _render_sidecar_records(text)
+
+
+def _append_sidecar_record(text, record):
+    """Append a record line to sidecar text, preserving existing content."""
+    body = text or ''
+    if body and not body.endswith('\n'):
+        body += '\n'
+    return body + record + '\n'
+
+
+def append_acceptance_record(body, record):
+    """Append evidence to prose after legacy history has been migrated."""
+    return body + '\n\n## Acceptance record\n\n' + record + '\n'
+
+
+def _write_text(path, text):
+    """Atomically write UTF-8 text, creating parent directories."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.work-write-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
+            stream.write(text)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def _split_inline_history(body):
+    """Separate exact legacy sections; later prose and fenced examples stay put."""
+    prose, sections = [], []
+    current = None
+    fence = None
+    for line in body.splitlines(keepends=True):
+        heading = line.rstrip('\r\n')
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
+        if marker and current is None:
+            token = marker[1]
+            if fence is None:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence):
+                fence = None
+        if fence is None and heading.startswith('## '):
+            current = [] if heading == HISTORY_HEADING else None
+            if current is not None:
+                sections.append(current)
+        (prose if current is None else current).append(line)
+    return ''.join(prose), [''.join(section) for section in sections]
+
+
+def _migrate_inline_to_sidecar(body, sidecar_text):
+    """Preserve each complete legacy section in an untimestamped JSON envelope.
+
+    No parsing, deduplication, whitespace normalization, or invented dates. If
+    both formats exist, legacy blocks precede sidecar observations; their relative
+    chronology is unknown. Removing the section makes subsequent writes idempotent.
+    """
+    body, sections = _split_inline_history(body)
+    prefix = ''.join('\t'.join(('', HISTORY_VERSION, 'legacy', '', '',
+                               json.dumps(section))) + '\n'
+                     for section in sections)
+    return body, prefix + (sidecar_text or '') if sections else sidecar_text
+
+
+def _safe_sidecar(root, path):
+    board = root / '.work'
+    if not path.is_relative_to(board):
+        fail(f'Unsafe history path: {path}')
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            fail(f'Unsafe history symlink: {part}')
+        if part == board:
+            break
+    if path.exists() and not path.is_file():
+        fail(f'History is not a regular file: {path}')
+    if path.parent.exists() and not path.parent.is_dir():
+        fail(f'History directory is not a directory: {path.parent}')
+
+
+def _read_sidecar(root, path):
+    _safe_sidecar(root, path)
+    return path.read_bytes().decode('utf-8') if path.exists() else None
 
 
 def _archive_json(text):
@@ -51,7 +286,7 @@ def _archive_ticket(content, accepted=True, completed=('done',)):
     if not isinstance(content, str):
         fail('Ticket content must be a UTF-8 string')
     content.encode('utf-8')  # Reject lone surrogates, including JSON escape forms.
-    parts = content.replace('\r\n', '\n').split('---\n', 2)
+    parts = re.split(r'(?m)^---\r?\n', content, maxsplit=2)
     if len(parts) != 3 or parts[0]:
         fail('Expected JSON ticket frontmatter between --- lines')
     meta = _archive_json(parts[1])
@@ -83,7 +318,7 @@ def _archive_ticket(content, accepted=True, completed=('done',)):
         reviewer = meta.get('reviewer')
         if meta['status'] not in completed or not isinstance(reviewer, str) or not reviewer.strip() or '\n' in reviewer or '\r' in reviewer:
             fail(f'{identity}: archive requires done status and a recorded reviewer')
-        body = parts[2]
+        body = parts[2].replace('\r\n', '\n')
         if re.search(r'^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+\[ \](?=[ \t\r\n]|$)', body, re.MULTILINE):
             fail(f'{identity}: unchecked acceptance/completion items remain')
         sections = re.split(r'^## Acceptance record[ \t]*\n', body, flags=re.MULTILINE)
@@ -101,8 +336,11 @@ def _archive_ticket(content, accepted=True, completed=('done',)):
 
 
 def _archive_record(record):
-    if not isinstance(record, dict) or set(record) != {'id', 'path', 'sha256', 'content'}:
-        fail('Archive ticket requires id, path, sha256, and content')
+    keys = {'id', 'path', 'sha256', 'content', 'history'}
+    if not isinstance(record, dict) or not {'id', 'path', 'sha256', 'content'} <= set(record) or set(record) - keys:
+        fail('Archive ticket requires id, path, sha256, content, and an optional history sidecar')
+    if 'history' in record and record['history'] is not None and not isinstance(record['history'], str):
+        fail(f'{record.get("id", "?" )}: archive history must be a string sidecar or null')
     meta, _ = _archive_ticket(record['content'])
     if record['id'] != meta['id']:
         fail('Archive ID disagrees with ticket content')
@@ -235,13 +473,16 @@ class TicketFileHistory:
             path = fields[index].decode('utf-8')
             index += 1
             identity = _ticket_path_id(path)
-            if not identity:
+            if identity:
+                changes.setdefault(oid, {}).setdefault(identity, []).append((path, mode, blob))
+                name = PurePosixPath(path)
+                stage = name.parent.parent.name if name.name == 'README.md' else name.parent.name
+                if status == 'D' and stage == 'done':
+                    self.deleted.setdefault(oid, []).append((path, old_mode, old_blob))
                 continue
-            changes.setdefault(oid, {}).setdefault(identity, []).append((path, mode, blob))
-            name = PurePosixPath(path)
-            stage = name.parent.parent.name if name.name == 'README.md' else name.parent.name
-            if status == 'D' and stage == 'done':
-                self.deleted.setdefault(oid, []).append((path, old_mode, old_blob))
+            sidecar_id = _sidecar_path_id(path)
+            if sidecar_id or PurePosixPath(path).name == HISTORY_DIR:
+                changes.setdefault(oid, {}).setdefault(path, []).append((path, mode, blob))
 
         # rev-list topological order is descendants first; construct file states
         # in the opposite order so a commit's first-parent state is available.
@@ -311,6 +552,21 @@ def archive_history(root, revision='HEAD'):
     blobs = [blob for entries in files.deleted.values() for _, mode, blob in entries
              if mode in ('100644', '100755')]
     objects.load(blobs)
+    sidecars = {}
+    unsafe_history_dirs = set()
+    for oid, entries in files.deleted.items():
+        for path, _, _ in entries:
+            identity = _ticket_path_id(path)
+            kind = 'epic' if path.endswith('/README.md') else 'task'
+            sidecar_path = _sidecar_path(PurePosixPath(path), kind, identity).as_posix()
+            if parents[oid]:
+                state = files.at(parents[oid][0], sidecar_path)
+                if sidecar_path in state:
+                    sidecars[oid, path] = state[sidecar_path]
+                history_dir = PurePosixPath(sidecar_path).parent.as_posix()
+                if files.at(parents[oid][0], history_dir):
+                    unsafe_history_dirs.add((oid, path))
+    objects.load([blob for mode, blob in sidecars.values() if mode in ('100644', '100755')])
     for oid, entries in files.deleted.items():
         for path, mode, blob in sorted(entries):
             identity = _ticket_path_id(path)
@@ -323,6 +579,18 @@ def archive_history(root, revision='HEAD'):
                 _archive_record(record)
             except (ValueError, UnicodeError):
                 continue  # Ordinary deletion is never evidence of acceptance by itself.
+            sidecar = sidecars.get((oid, path))
+            if sidecar is not None and sidecar[0] in ('100644', '100755'):
+                try:
+                    record['history'] = objects.blob(sidecar[1]).decode('utf-8')
+                except UnicodeError:
+                    # Supplementary logs never turn an accepted file into an
+                    # unaccepted record. Preserve the bytes for explicit recovery.
+                    record['history_error'] = 'Non-UTF-8 history sidecar; restore/reconcile its Git blob explicitly'
+            elif sidecar is not None:
+                record['history_error'] = 'Nonregular history sidecar; restore/reconcile its Git blob explicitly'
+            if (oid, path) in unsafe_history_dirs:
+                record['history_error'] = 'Nonregular history directory; restore/reconcile its Git blob explicitly'
             source = files.at(parents[oid][0], identity)
             if len(source) != 1:
                 fail(f'{oid}: {identity}: duplicate snapshot records')
@@ -358,7 +626,8 @@ def archive_history(root, revision='HEAD'):
                 if not state and not any(is_ancestor(oid, newer) for newer, _ in maximal):
                     fail(f'{identity}: later or conflicting deletion at {oid} lacks accepted done evidence; '
                          'restore and reconcile the saved ticket before treating it as completed')
-        if len({record['content'] for _, record in maximal}) != 1:
+        if len({(record['content'], record.get('history'), record.get('history_error'))
+                for _, record in maximal}) != 1:
             fail(f'{identity}: conflicting archive records in incomparable commits: '
                  + ', '.join(sorted(oid for oid, _ in maximal))
                  + '; reconcile explicitly in a descendant archive commit')
@@ -451,8 +720,8 @@ def ensure_container_states(container):
 
 
 def read(path):
-    text = path.read_text(encoding='utf-8')
-    parts = text.split('---\n', 2)
+    text = path.read_bytes().decode('utf-8')
+    parts = re.split(r'(?m)^---\r?\n', text, maxsplit=2)
     if len(parts) != 3 or parts[0]:
         fail(f'{path}: expected JSON frontmatter between --- lines')
     try:
@@ -469,7 +738,7 @@ def write(path, meta, body):
     # Same-directory replacement prevents partial ticket contents after interruption.
     fd, name = tempfile.mkstemp(prefix='.work-write-', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
             stream.write(content)
         os.replace(name, path)
     finally:
@@ -577,6 +846,7 @@ def check(root, items, archives=None):
             fail(f'{identity}: filename must start with its ID')
         if not path.resolve().is_relative_to((root / '.work').resolve()):
             fail(f'{identity}: ticket escapes .work')
+        _safe_sidecar(root, _sidecar_path(path, kind, identity))
         deps = meta.get('depends_on', [])
         if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
             fail(f'{identity}: depends_on must be a list of IDs')
@@ -769,26 +1039,83 @@ def preflight(root, identity, purpose='execute'):
     print('OK: mechanical checks passed; required decisions still belong to the user/agent.')
 
 
-def persist(root, items, identity, meta, body):
-    path, old, _ = get(items, identity)
-    if old['status'] != meta['status']:
+def _history_lines(content):
+    """Return non-empty history event lines from ticket content, in order."""
+    parts = re.split(r'(?m)^---\r?\n', content, maxsplit=2)
+    if len(parts) != 3:
+        return []
+    return [line for section in _split_inline_history(parts[2])[1]
+            for line in section.splitlines()[1:] if line.strip()]
+
+
+def _strip_history(content):
+    """Return ticket content with the ## History section removed.
+
+    History events are metadata about transitions; comparing acceptance
+    signatures and detecting duplicate merges should ignore them.
+    """
+    parts = re.split(r'(?m)^---\r?\n', content, maxsplit=2)
+    if len(parts) != 3:
+        return content
+    stripped = _split_inline_history(parts[2])[0].rstrip('\n') + '\n'
+    prefix = content[:-len(parts[2])] if parts[2] else content
+    return prefix + stripped
+
+
+def persist(root, items, identity, meta, body, event=None, note=None, timestamp=None,
+            acceptance_record=None):
+    path, old, old_body = get(items, identity)
+    if meta == old and body == old_body and acceptance_record is None:
+        return
+    kind = old['kind']
+    status_changed = old['status'] != meta['status']
+    sidecar_path = _sidecar_path(path, kind, identity)
+    # Migrate any legacy inline history to the sidecar and strip it from the body.
+    original_sidecar = _read_sidecar(root, sidecar_path)
+    sidecar_text = original_sidecar
+    body, sidecar_text = _migrate_inline_to_sidecar(body, sidecar_text)
+    if acceptance_record is not None:
+        # Adding separators before migration would change a legacy section's
+        # exact ending (including an absent final newline).
+        body = append_acceptance_record(body, acceptance_record)
+    if status_changed:
+        actual_event = event or _transition_event(old['status'], meta['status'])
+        record = history_event(actual_event, old['status'], meta['status'], note, timestamp)
+        sidecar_text = _append_sidecar_record(sidecar_text, record)
+    original_ticket = path.read_bytes().decode('utf-8')
+    ticket_mode = path.stat().st_mode & 0o777
+    sidecar_mode = sidecar_path.stat().st_mode & 0o777 if original_sidecar is not None else 0o644
+    destination = None
+    if status_changed:
         base = get(items, old['parent'])[0].parent if old.get('parent') else root / '.work'
-        source = path.parent if old['kind'] in ('group', 'epic') else path
+        source = path.parent if kind in ('group', 'epic') else path
         destination = base / meta['status'] / source.name
         if not destination.resolve().is_relative_to((root / '.work').resolve()):
             fail(f'Destination escapes .work: {destination}')
         if destination.exists() or destination.is_symlink():
             fail(f'Destination exists: {destination}')
         destination.parent.mkdir(parents=True, exist_ok=True)
-        # Update before rename; roll back if the filesystem rejects the move.
+    try:
+        if sidecar_text is not None:
+            _write_text(sidecar_path, sidecar_text)
+            sidecar_path.chmod(sidecar_mode)
         write(path, meta, body)
-        try:
+        path.chmod(ticket_mode)
+        if destination is not None:
             source.rename(destination)
-        except OSError:
-            write(path, old, items[identity][2])
-            raise
-    else:
-        write(path, meta, body)
+    except OSError:
+        _write_text(path, original_ticket)
+        path.chmod(ticket_mode)
+        if original_sidecar is not None:
+            _write_text(sidecar_path, original_sidecar)
+            sidecar_path.chmod(sidecar_mode)
+        elif sidecar_path.exists():
+            sidecar_path.unlink()
+            try:
+                sidecar_path.parent.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def initialize_states(board):
@@ -840,7 +1167,17 @@ def create(root, items, args, archives=None):
                 depends_on=[], implementer=None, reviewer=None, branch=None, base_branch=None)
     template = TOOLKIT / 'templates' / f'{args.kind}.md'
     body = template.read_text(encoding='utf-8').replace('{{title}}', args.title)
-    write(path, meta, body)
+    sidecar = _sidecar_path(path, args.kind, identity)
+    _safe_sidecar(root, sidecar)
+    if sidecar.exists():
+        fail(f'History destination exists: {sidecar}')
+    try:
+        _write_text(sidecar, history_event('created', new_status='backlog') + '\n')
+        write(path, meta, body)
+    except OSError:
+        if sidecar.exists():
+            sidecar.unlink()
+        raise
     print(identity)
 
 
@@ -852,6 +1189,8 @@ def restore(root, items, archives, record, status):
     existing container directory missing its README is completed in place.
     """
     meta, body = _archive_ticket(record['content'], accepted=False)
+    if record.get('history_error'):
+        fail(record['history_error'])
     identity = record['id']
     provenance = PurePosixPath(record['path'])
     if meta['parent']:
@@ -864,6 +1203,10 @@ def restore(root, items, archives, record, status):
     if meta['kind'] in ('group', 'epic'):
         container = base / provenance.parent.name
         destination = container / 'README.md'
+        sidecar = _sidecar_path(destination, meta['kind'], identity)
+        existing_history = _read_sidecar(root, sidecar)
+        if existing_history is not None and existing_history != record.get('history', ''):
+            fail(f'Divergent history destination: {sidecar}; reconcile explicitly first')
         if container.is_symlink() or (container.exists() and not container.is_dir()):
             fail(f'Destination exists: {container}')
         if (container / 'README.md').exists() or (container / 'README.md').is_symlink():
@@ -880,32 +1223,432 @@ def restore(root, items, archives, record, status):
             if not target.resolve().is_relative_to((root / '.work').resolve()):
                 fail(f'Destination escapes .work: {target}')
             moves.append((source, target))
+            if cm['kind'] in ('story', 'task'):
+                child_sidecar = _sidecar_path(path, cm['kind'], child)
+                target_sidecar = _sidecar_path(target, cm['kind'], child)
+                _safe_sidecar(root, target_sidecar)
+                if _read_sidecar(root, child_sidecar) is not None and child_sidecar != target_sidecar:
+                    if target_sidecar.exists():
+                        fail(f'Destination exists: {target_sidecar}')
+                    moves.append((child_sidecar, target_sidecar))
         if not destination.resolve().is_relative_to((root / '.work').resolve()):
             fail(f'Destination escapes .work: {destination}')
         container.mkdir(parents=True, exist_ok=True)
         ensure_container_states(container)
         for source, target in moves:
+            target.parent.mkdir(parents=True, exist_ok=True)
             source.rename(target)  # Moving a live child container carries its descendants.
     else:
         destination = base / provenance.name
         if destination.exists() or destination.is_symlink():
             fail(f'Destination exists: {destination}')
+        sidecar = _sidecar_path(destination, meta['kind'], identity)
+        existing_history = _read_sidecar(root, sidecar)
+        if existing_history is not None and existing_history != record.get('history', ''):
+            fail(f'Divergent history destination: {sidecar}; reconcile explicitly first')
         destination.parent.mkdir(parents=True, exist_ok=True)
     if not destination.resolve().is_relative_to((root / '.work').resolve()):
         fail(f'Destination escapes .work: {destination}')
-    write(destination, dict(meta, status=status), body)
+    sidecar_text = record.get('history')
+    body, sidecar_text = _migrate_inline_to_sidecar(body, sidecar_text)
+    sidecar_text = _append_sidecar_record(sidecar_text, history_event('reopened', meta['status'], status))
+    try:
+        _write_text(sidecar, sidecar_text)
+        write(destination, dict(meta, status=status), body)
+    except OSError:
+        if existing_history is None:
+            if sidecar.exists():
+                sidecar.unlink()
+        else:
+            _write_text(sidecar, existing_history)
+        raise
+
+
+def _default_branch(root):
+    """Return the repository's actual default branch, refusing ambiguity.
+
+    Uses only locally available evidence, never touching a remote or guessing.
+    A recorded remote default (`refs/remotes/origin/HEAD`) is authoritative,
+    then this repository's own `init.defaultBranch`, then a lone main/master.
+    Once evidence names a default whose local branch is missing, refuse with
+    guidance instead of silently substituting another branch. A global
+    `init.defaultBranch` preference does not describe an existing repository,
+    so only the repository-local value is treated as evidence.
+    """
+    head = _git(root, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
+    if head.returncode == 0:
+        remote = head.stdout.strip().removeprefix('refs/remotes/')
+        default = remote.partition('/')[2]
+        if default:
+            if _git(root, 'show-ref', '--verify', '--quiet',
+                    f'refs/heads/{default}').returncode == 0:
+                return default
+            fail(f'Cannot determine default branch: origin/HEAD records {default!r}, '
+                 f'which has no local branch; check out {default} or record an '
+                 'explicit base_branch')
+
+    configured = _git(root, 'config', '--local', '--get',
+                      'init.defaultBranch').stdout.strip()
+    if configured:
+        if _git(root, 'show-ref', '--verify', '--quiet',
+                f'refs/heads/{configured}').returncode == 0:
+            return configured
+        fail(f'Cannot determine default branch: init.defaultBranch is '
+             f'{configured!r}, which has no local branch; check out {configured} '
+             'or record an explicit base_branch')
+
+    candidates = []
+    for name in ('main', 'master'):
+        if _git(root, 'show-ref', '--verify', '--quiet', f'refs/heads/{name}').returncode == 0:
+            candidates.append(name)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        fail('Cannot determine default branch: both main and master exist; record an explicit base_branch')
+
+    branches = [b for b in _git(root, 'for-each-ref', '--format=%(refname:short)',
+                                'refs/heads').stdout.splitlines() if b]
+    if len(branches) == 1:
+        return branches[0]
+    fail('Cannot determine default branch: the repository default is ambiguous; '
+         'configure init.defaultBranch or create a main/master branch')
+
+
+def _branch_in_worktree(root, branch):
+    """Return the worktree path that holds branch, or None."""
+    worktrees = _git_ok(root, 'worktree', 'list', '--porcelain').stdout
+    for entry in worktrees.strip().split('\n\n'):
+        fields = dict(line.partition(' ')[::2] for line in entry.splitlines())
+        wt_branch = fields.get('branch', '').removeprefix('refs/heads/')
+        if wt_branch == branch:
+            return fields.get('worktree')
+    return None
+
+
+def _refuse_option_like_name(label, name):
+    """Refuse a branch/base name that Git could parse as an option argument."""
+    if name.startswith('-'):
+        fail(f'Invalid {label}: {name!r} must not start with "-"')
+    if '\x00' in name or '..' in name or name.endswith('.lock') or name.endswith('.'):
+        fail(f'Invalid {label}: {name!r}')
+
+
+def _resolve_current_branch(root, action):
+    """Resolve the actual symbolic branch HEAD points at, refusing detached HEAD."""
+    result = _git(root, 'symbolic-ref', '--quiet', 'HEAD')
+    if result.returncode == 1:
+        fail(f'Cannot set up branch: detached HEAD; {action} first')
+    if result.returncode:
+        fail(f'Cannot inspect branch: {result.stderr.strip()}')
+    return result.stdout.strip().removeprefix('refs/heads/')
+
+
+def _current_head_state(root):
+    """Describe HEAD's actual state without failing.
+
+    Returns the checked-out branch name, a `detached HEAD at <oid>` string, or
+    None when HEAD cannot be inspected at all. Used for accurate recovery
+    reporting when a switch fails partway through.
+    """
+    sym = _git(root, 'symbolic-ref', '--quiet', 'HEAD')
+    if sym.returncode == 0:
+        return sym.stdout.strip().removeprefix('refs/heads/')
+    resolved = _git(root, 'rev-parse', '--verify', '--quiet', 'HEAD')
+    if resolved.returncode == 0:
+        return 'detached HEAD at ' + resolved.stdout.strip()
+    return None
+
+
+def _resolve_group_branch(root, identity, parent_meta, status):
+    """Resolve a WIP parent group's recorded branch and confirm it exists."""
+    if parent_meta['kind'] != 'group':
+        fail(f'{identity}: invalid parent kind')
+    if parent_meta['status'] != status:
+        fail(f'Cannot set up branch for {identity}: parent group {parent_meta["id"]} is not {status.upper()}')
+    branch = parent_meta.get('branch')
+    if not branch:
+        fail(f'Cannot set up branch for {identity}: parent group {parent_meta["id"]} has no recorded branch')
+    _refuse_option_like_name('parent group branch', branch)
+    if _git(root, 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}').returncode:
+        fail(f'Cannot set up branch for {identity}: parent group {parent_meta["id"]} '
+             f'records branch {branch!r}, which does not exist locally')
+    return branch
+
+
+def _propose_branch(identity, title):
+    slug = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60] or 'ticket'
+    return f'feature/{identity}-{slug}'
+
+
+def _validate_branch_setup_targets(root, branch, base, current):
+    """Check branch/base names and existence; refuse conflicts before any write."""
+    _refuse_option_like_name('branch', branch)
+    _refuse_option_like_name('base branch', base)
+    if _git(root, 'check-ref-format', f'refs/heads/{branch}').returncode:
+        fail(f'Invalid branch name: {branch!r}')
+    if _git(root, 'check-ref-format', f'refs/heads/{base}').returncode:
+        fail(f'Invalid base branch name: {base!r}')
+    if _git(root, 'show-ref', '--verify', '--quiet', f'refs/heads/{base}').returncode:
+        fail(f'Missing base branch: {base!r}')
+    if branch != current:
+        holder = _branch_in_worktree(root, branch)
+        if holder is not None:
+            fail(f'Branch {branch!r} is already checked out in {holder}')
+
+
+def _check_branch_start_gates(identity, selected, items, archives):
+    """Refuse blocked ancestors and unfinished dependencies before any write."""
+    chain = [selected, *[lookup(items, archives, i)[1]
+                         for i in ancestors(items, identity, archives)]]
+    for meta in chain:
+        if meta is not selected and meta['status'] not in ('backlog', 'wip'):
+            fail(f'Ancestor {meta["id"]} is {meta["status"]}; resolve its gate before starting')
+        for dep in meta.get('depends_on', []):
+            if lookup(items, archives, dep)[1]['status'] not in COMPLETED:
+                fail(f'{meta["id"]}: unfinished dependency {dep}')
+
+
+def _verify_actual_checkout(root, branch):
+    """Confirm HEAD really points at the requested branch, not a detached HEAD."""
+    actual = _resolve_current_branch(root, 'check out a branch')
+    if actual != branch:
+        fail(f'Checked out {actual!r} instead of the requested {branch!r}; '
+             'undo manually only if this partial switch was unintended')
+
+
+def _branch_ref_presence(root, branch):
+    """Report whether a local branch ref is present, absent, or uninspectable.
+
+    `show-ref --verify --quiet` exits 0 for an existing ref and 1 for a missing
+    one; any other code means existence cannot be determined and is reported as
+    'error' rather than guessed at.
+    """
+    result = _git(root, 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}')
+    if result.returncode == 0:
+        return 'present'
+    if result.returncode == 1:
+        return 'absent'
+    return 'error'
+
+
+def _branch_setup_failure(root, branch, source, checkout_attempted, target_existed_before, error):
+    """Build an accurate, non-destructive report for an incomplete branch setup.
+
+    Reports only observed before/after facts: whether the target ref existed
+    before the attempt and whether it exists now (present, absent, or
+    uninspectable), whether a checkout was actually invoked, and the resulting
+    HEAD (source/target/other/detached/unknown). Every existence claim is based
+    on the observed after-state, never merely the before-state, and never
+    asserts commit/object retention from ref existence. It never infers branch
+    creation from HEAD alone and never rolls back, resets, deletes, or switches
+    back automatically.
+    """
+    head = _current_head_state(root)
+    target_now = _branch_ref_presence(root, branch)
+    if target_now == 'error':
+        target_note = (f"branch {branch!r} could not be inspected afterward, so its "
+                       'current existence is uncertain')
+    elif target_existed_before and target_now == 'present':
+        target_note = f"branch {branch!r} already existed before this command and still exists"
+    elif target_existed_before:
+        target_note = f"branch {branch!r} already existed before this command but no longer exists"
+    elif target_now == 'present':
+        target_note = f"branch {branch!r} was newly created"
+    else:
+        target_note = f"branch {branch!r} does not exist"
+
+    recovery = (f'Safe recovery is a manual `git checkout {source}` after inspecting '
+                '`git branch --show-current` and `git show-ref`; nothing was '
+                'rolled back, reset, deleted, or switched back automatically.')
+    prefix = f'Branch setup did not complete: {error}. '
+
+    if head is None:
+        return (f'{prefix}The resulting HEAD could not be inspected, so the exact Git state '
+                f'is uncertain; {target_note}. {recovery}')
+    if head.startswith('detached HEAD'):
+        return f'{prefix}It left {head} and {target_note}. {recovery}'
+    if head == source:
+        if checkout_attempted:
+            return (f'{prefix}HEAD ended back on {source!r} even though a checkout was '
+                    f'attempted, and {target_note}. Do not assume no Git mutation occurred; '
+                    f'inspect the refs and HEAD above before retrying. {recovery}')
+        return (f'{prefix}HEAD remained on {source!r} and no checkout was attempted; '
+                f'{target_note}. {recovery}')
+    if head == branch:
+        return (f'{prefix}HEAD is now on the target branch {branch!r} and {target_note}. {recovery}')
+    return (f'{prefix}HEAD is now on an unexpected branch {head!r} and {target_note}. {recovery}')
+
+
+def setup_branch_start(root, items, args, archives):
+    """Create or check out a branch for a backlog epic or group, then start it.
+
+    Dry run prints the proposal and changes no files, index, refs, or objects.
+    Refusals leave the board, refs, history, and working tree untouched. Only a
+    completed branch setup records actual targets and starts the selected item.
+    """
+    identity = args.id
+    _, old, _, archived = lookup(items, archives, identity)
+    if archived is not None:
+        fail(f'{identity} is archived; reopen it first')
+    if old['kind'] not in ('group', 'epic'):
+        fail('--setup-branch is only available for backlog epics and groups')
+    if old['status'] != 'backlog':
+        fail(f'Cannot set up branch for {identity}: only backlog items are eligible')
+
+    git = _git(root, 'rev-parse', '--show-toplevel')
+    if git.returncode:
+        if 'not a git repository' in git.stderr.lower():
+            fail('Cannot set up branch: not a Git repository')
+        fail(f'Cannot inspect Git context: {git.stderr.strip()}')
+
+    current = _resolve_current_branch(root, 'check out a branch')
+
+    status = _git(root, 'status', '--short', '--untracked-files=normal')
+    if status.returncode:
+        fail('Cannot set up branch: could not inspect the working tree '
+             f'(git status failed: {status.stderr.strip() or status.stdout.strip()}); '
+             'resolve the Git error before starting')
+    if status.stdout.strip():
+        fail('Cannot set up branch: the working tree has changes; commit or preserve them first')
+
+    # Resolve the intended base, honoring a recorded value or the WIP parent
+    # group's branch, and falling back to the repository's actual default.
+    parent = old.get('parent')
+    parent_meta = None
+    group_branch = None
+    if parent:
+        _, parent_meta, _, parent_record = lookup(items, archives, parent)
+        if parent_record is not None:
+            fail(f'Parent {parent} is archived; reopen it first')
+        group_branch = _resolve_group_branch(root, identity, parent_meta, 'wip')
+    base = old.get('base_branch')
+    if base is None:
+        base = group_branch if group_branch is not None else _default_branch(root)
+    elif group_branch is not None and base != group_branch:
+        fail(f'Cannot set up branch for {identity}: recorded base {base!r} conflicts '
+             f'with WIP parent group {parent_meta["id"]} branch {group_branch!r}; '
+             'resolve the recorded integration base explicitly')
+
+    # Honor a recorded branch, or propose feature/<ID>-<slug>.
+    branch = old.get('branch') or _propose_branch(identity, old['title'])
+
+    _validate_branch_setup_targets(root, branch, base, current)
+    _check_branch_start_gates(identity, old, items, archives)
+
+    if args.dry_run:
+        print(f'{identity}: backlog -> wip')
+        print(f'Branch: {branch}')
+        print(f'Base: {base}')
+        print('Metadata writes: branch, base_branch')
+        return
+
+    target_existed_before = (_git(root, 'show-ref', '--verify', '--quiet',
+                                   f'refs/heads/{branch}').returncode == 0)
+    checkout_attempted = False
+    try:
+        if branch == current:
+            print(f'Already on {branch}')
+        else:
+            checkout_attempted = True
+            if target_existed_before:
+                _git_ok(root, 'checkout', branch)
+                print(f'Checked out {branch}')
+            else:
+                _git_ok(root, 'checkout', '-b', branch, base)
+                print(f'Created {branch} from {base}')
+        _verify_actual_checkout(root, branch)
+
+        # The board is branch-local: re-read it after switching and revalidate
+        # the complete applicable context before recording anything.
+        items = records(root)
+        archives = Archives(root)
+        check(root, items, archives)
+        _, old, body, archived = lookup(items, archives, identity)
+        if archived is not None:
+            fail(f'{identity} became archived during branch setup')
+        if old['kind'] not in ('group', 'epic') or old['status'] != 'backlog':
+            fail(f'{identity} changed state on the target branch during branch setup')
+
+        parent_meta = None
+        group_branch = None
+        if old.get('parent'):
+            _, parent_meta, _, parent_record = lookup(items, archives, old['parent'])
+            if parent_record is not None:
+                fail(f'Parent {old["parent"]} is archived on the target branch; reopen it first')
+            group_branch = _resolve_group_branch(root, identity, parent_meta, 'wip')
+        target_base = old.get('base_branch') or (group_branch if group_branch is not None else None)
+        target_branch = old.get('branch')
+
+        # Do not overwrite a changed recorded setup on the target branch, and
+        # do not record a target that disagrees with what was actually checked out.
+        if target_branch and target_branch != branch:
+            fail(f'{identity}: target branch records {target_branch!r}; refusing to overwrite '
+                 f'it with {branch!r}')
+        if target_base and target_base != base:
+            fail(f'{identity}: target branch records base {target_base!r}; refusing to overwrite '
+                 f'it with {base!r}')
+        if target_base and group_branch is not None and target_base != group_branch:
+            fail(f'{identity}: target branch records base {target_base!r} conflicting with WIP '
+                 f'parent group {parent_meta["id"]} branch {group_branch!r}')
+        _check_branch_start_gates(identity, old, items, archives)
+
+        # Record actual targets and start the item in a single persist.
+        persist(root, items, identity, dict(old, branch=branch, base_branch=base, status='wip'), body)
+    except (ValueError, OSError) as error:
+        # A failed checkout can still change Git state (detach HEAD, create or
+        # switch a ref, or switch branches), so report the observed before/after
+        # facts rather than assuming the source branch is unchanged. Never infer
+        # branch creation from HEAD alone, never claim no mutation after an
+        # attempted checkout, and never roll back automatically.
+        fail(_branch_setup_failure(root, branch, current, checkout_attempted,
+                                   target_existed_before, error))
+    print(f'{identity}: wip')
+
+
+def _confirm_from_wip(identity, title):
+    """Prompt for affirmative confirmation to accept a WIP ticket directly.
+
+    Noninteractive use is refused without hanging. Empty input, any other
+    answer, cancellation, or EOF leaves the ticket unchanged.
+    """
+    if not sys.stdin.isatty():
+        fail('--from-wip requires an interactive terminal')
+    print(f'Accept {identity} "{title}" directly from WIP, skipping the review handoff.',
+          file=sys.stderr)
+    print('Type the ticket ID to confirm, or press Enter/Ctrl-D to cancel: ',
+          file=sys.stderr, end='')
+    try:
+        answer = input()
+    except EOFError:
+        print('\nCancelled.', file=sys.stderr)
+        return False
+    if answer != identity:
+        print('Confirmation did not match; ticket unchanged.', file=sys.stderr)
+        return False
+    return True
 
 
 def transition(root, items, args, archives=None):
     target = {'start': 'wip', 'review': 'review', 'done': 'implemented', 'reopen': 'backlog'}[args.command]
     allowed = {'backlog': ('wip',), 'wip': ('review', 'backlog'),
                'review': ('implemented', 'wip', 'backlog'), 'implemented': ('backlog',), 'done': ('backlog',)}
+    from_wip = getattr(args, 'from_wip', False)
+    acceptance_record = None
     path, old, body, archived = lookup(items, archives, args.id)
     if args.command == 'reopen':
         return reopen_tickets(root, items, args, archives, old, body, archived)
     if archived is not None:
         fail(f'{args.id} is archived; reopen it first')
+    if args.command == 'done' and from_wip:
+        if old['status'] != 'wip':
+            fail('--from-wip is only valid for WIP tickets')
+        if old['kind'] not in ('story', 'task'):
+            fail('--from-wip is only available for stories and tasks')
+        allowed = dict(allowed)
+        allowed['wip'] = (*allowed['wip'], 'implemented')
     if target not in allowed[old['status']]:
+        if args.command == 'done' and old['status'] == 'wip' and not from_wip:
+            fail('Cannot accept a WIP ticket; use --from-wip to request explicit confirmation')
         fail(f"Cannot move {old['status']} to {target}")
     blocked = [d for d in old.get('depends_on', []) if lookup(items, archives, d)[1]['status'] not in COMPLETED]
     if blocked:
@@ -920,8 +1663,33 @@ def transition(root, items, args, archives=None):
             fail('Completion --by must match the recorded reviewer; use work assign first')
         if re.search(r'^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+\[ \](?=[ \t\r\n]|$)', body, re.MULTILINE):
             fail('Unchecked acceptance/completion items remain')
+        if old['status'] == 'wip' and from_wip:
+            if args.dry_run:
+                print(f'{args.id}: wip -> implemented (requires interactive confirmation with --from-wip)')
+                return
+            if not _confirm_from_wip(args.id, old['title']):
+                print(f'{args.id}: unchanged')
+                return
+            items = records(root)
+            archives = Archives(root)
+            check(root, items, archives)
+            path, old, body, archived = lookup(items, archives, args.id)
+            if old['status'] != 'wip':
+                fail(f'{args.id} changed status during confirmation')
+            if old['kind'] not in ('story', 'task'):
+                fail(f'{args.id} is no longer eligible for --from-wip')
+            blocked = [d for d in old.get('depends_on', []) if lookup(items, archives, d)[1]['status'] not in COMPLETED]
+            if blocked:
+                fail('Unfinished dependencies: ' + ', '.join(blocked))
+            unfinished = [c for c in children(items, args.id) if get(items, c)[1]['status'] not in COMPLETED]
+            if unfinished:
+                fail('Unfinished children: ' + ', '.join(unfinished))
+            if old.get('reviewer') != args.by:
+                fail('Completion --by must match the recorded reviewer; use work assign first')
+            if re.search(r'^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+\[ \](?=[ \t\r\n]|$)', body, re.MULTILINE):
+                fail('Unchecked acceptance/completion items remain')
         stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')
-        body += f'\n## Acceptance record\n\n{stamp} — {args.by}: {args.evidence}\n'
+        acceptance_record = f'{stamp} — {args.by}: {args.evidence}'
     if old.get('parent'):
         _, _, _, parent_record = lookup(items, archives, old['parent'])
         if parent_record is not None:
@@ -929,7 +1697,8 @@ def transition(root, items, args, archives=None):
     if args.dry_run:
         print(f'{args.id}: {old["status"]} -> {target}')
         return
-    persist(root, items, args.id, dict(old, status=target), body)
+    persist(root, items, args.id, dict(old, status=target), body,
+            acceptance_record=acceptance_record)
     print(f'{args.id}: {target}')
 
 
@@ -964,6 +1733,28 @@ def reopen_tickets(root, items, args, archives, old, body, archived):
             dependents.append(record['id'])
     if dependents:
         fail('Reopen completed dependents first: ' + ', '.join(dependents))
+    # Validate future sidecar destinations before reopening any ancestor. A
+    # rejected descendant log must not leave new ancestor observations behind.
+    projected = {}
+    for identity in [*reversed(reopen), args.id]:
+        path, meta, _, record = lookup(items, archives, identity)
+        status = ('backlog' if identity == args.id else 'wip'
+                  if record is not None or meta['status'] in COMPLETED else meta['status'])
+        parent = projected.get(meta['parent'])
+        if parent is None and meta['parent']:
+            parent = get(items, meta['parent'])[0]
+        base = parent.parent if parent is not None else root / '.work'
+        old_path = PurePosixPath(record['path']) if record is not None else path
+        destination = (base / status / old_path.parent.name / 'README.md'
+                       if meta['kind'] in ('group', 'epic') else base / status / old_path.name)
+        projected[identity] = destination
+        sidecar = _sidecar_path(destination, meta['kind'], identity)
+        existing_history = _read_sidecar(root, sidecar)
+        if record is not None:
+            if record.get('history_error'):
+                fail(record['history_error'])
+            if existing_history is not None and existing_history != record.get('history', ''):
+                fail(f'Divergent history destination: {sidecar}; reconcile explicitly first')
     if args.dry_run:
         for identity in [args.id, *reopen]:
             if identity in archived_records:
@@ -1087,20 +1878,47 @@ def commit_prepare(root, items, branch, requested=None, selection=None, merging=
         if meta['kind'] in ('group', 'epic'):
             allowed = ({entry[1] for entry in entries} if selection is None else
                        {p for p, m, _ in items.values() if m['status'] in COMPLETED})
+            owned = {_sidecar_path(p, m['kind'], i) for i, (p, m, _) in items.items()
+                     if p.is_relative_to(path.parent)}
+            archived_owned = None
             for child in path.parent.rglob('*'):
-                if child.is_symlink() or (child.is_file() and child not in allowed and
-                                          not (child.name == '.gitkeep' and child.stat().st_size == 0)):
-                    fail(f'{identity}: unknown ancillary file in container; move it explicitly first: {child}')
+                if child.is_symlink():
+                    fail(f'{identity}: unexpected symlink in container; remove it explicitly first: {child}')
+                if child.is_file() and child not in allowed and \
+                        not (child.name == '.gitkeep' and child.stat().st_size == 0):
+                    if child not in owned:
+                        if archived_owned is None:
+                            _, restored = merge_saved_descendants(root, items, Archives(root), identity, path.parent)
+                            archived_owned = {_sidecar_path(p, m['kind'], i) for i, p, _, _, m in restored}
+                        if child not in archived_owned:
+                            fail(f'{identity}: unknown ancillary file in container; move it explicitly first: {child}')
+                    if child.parent.name != HISTORY_DIR or _sidecar_path_id(child) is None:
+                        fail(f'{identity}: unknown ancillary file in container; move it explicitly first: {child}')
             units.append((path.parent.relative_to(root).as_posix(), identity))
         else:
             units.append((relpath, identity))
+            sidecar = _sidecar_path(path, meta['kind'], identity)
+            _safe_sidecar(root, sidecar)
+            if sidecar.is_file():
+                units.append((sidecar.relative_to(root).as_posix(), identity))
     # A selected ancestor already covers its descendants. Never delete twice.
     units = [(unit, identity) for unit, identity in units
-             if not any(unit.startswith(other + '/') for other, _ in units if other != unit)]
+              if not any(unit.startswith(other + '/') for other, _ in units if other != unit)]
+    for unit, _ in units:
+        source = root / unit
+        for path in source.rglob('*') if source.is_dir() else [source]:
+            if _sidecar_path_id(path) is None or not path.is_file():
+                continue
+            _safe_sidecar(root, path)
+            relative = path.relative_to(root).as_posix()
+            staged = _git_ok(root, 'ls-files', '--stage', '-z', '--', relative).stdout.split()
+            if (not staged or staged[0] not in ('100644', '100755') or
+                    _git_ok(root, 'hash-object', '--no-filters', '--', relative).stdout.strip() != staged[1]):
+                fail(f'History staged bytes differ from working bytes or file is not regular: {relative}')
     return entries, units
 
 
-def commit_message(subject, entries, verb='archive'):
+def commit_message(subject, entries, verb='archive', include_list=True):
     entries = sorted(entries, key=lambda entry: entry[0])
     titles = [' '.join(entry[4]['title'].split()) for entry in entries]
     # Validate complete acceptance without putting the records in the message.
@@ -1114,6 +1932,8 @@ def commit_message(subject, entries, verb='archive'):
         subject = f'{kind}: {description}'
         if len(subject) > 72:
             subject = subject[:69].rstrip() + '...'
+    if not include_list:
+        return f'{subject}\n'
     summary = '\n'.join(f'- {entry[0]} — {title}' for entry, title in zip(entries, titles))
     return f'{subject}\n\n{ARCHIVE_HEADING}\n\n{summary}\n'
 
@@ -1465,6 +2285,7 @@ def retained_plan(root, items, selected, units):
             identity = paths.get(path)
             if identity in selected:
                 _, meta, body = items[identity]
+                body = _split_inline_history(body)[0]
                 content = ('---\n' + json.dumps(dict(meta, status='done'), indent=2, ensure_ascii=False)
                            + '\n---\n' + body).encode('utf-8')
                 target = destinations[identity]
@@ -1480,6 +2301,25 @@ def retained_plan(root, items, selected, units):
             if target_rel in after or (target != path and (target.exists() or target.is_symlink())):
                 fail(f'Destination exists: {target}')
             after[target_rel] = (content, before[rel][1])
+    # Selected tickets record their `committed` transition in the sidecar, not
+    # the Markdown. Sidecars of unselected tickets are carried unchanged by the
+    # loop above; a selected leaf's sidecar (outside any selected container) is
+    # captured here so the transition survives without moving the container.
+    for identity in sorted(selected):
+        path, meta, _ = items[identity]
+        old_sidecar = _sidecar_path(path, meta['kind'], identity)
+        new_sidecar = _sidecar_path(destinations[identity], meta['kind'], identity)
+        _safe_sidecar(root, new_sidecar)
+        mode = old_sidecar.stat().st_mode & 0o777 if old_sidecar.is_file() else 0o644
+        old_rel = old_sidecar.relative_to(root).as_posix()
+        if old_rel not in before and old_sidecar.is_file():
+            before[old_rel] = (old_sidecar.read_bytes(), mode)
+        _, text = _migrate_inline_to_sidecar(items[identity][2], _read_sidecar(root, old_sidecar))
+        text = _append_sidecar_record(text, history_event('committed', 'implemented', 'done'))
+        new_rel = new_sidecar.relative_to(root).as_posix()
+        if new_sidecar != old_sidecar and new_rel not in after and new_sidecar.exists():
+            fail(f'History destination exists: {new_sidecar}')
+        after[new_rel] = (text.encode('utf-8'), mode)
     entries = [(i, destinations[i], destinations[i].relative_to(root).as_posix(),
                 after[destinations[i].relative_to(root).as_posix()][0].decode('utf-8'),
                 dict(items[i][1], status='done')) for i in sorted(selected)]
@@ -1498,6 +2338,8 @@ def decode_files(files):
 def file_map_apply(root, old, new):
     for rel, (content, mode) in new.items():
         path = root / rel
+        if _sidecar_path_id(path):
+            _safe_sidecar(root, path)
         if path.is_symlink() or (path.exists() and rel not in old and
                                 (not path.is_file() or path.read_bytes() != content)):
             fail(f'Destination changed: {path}; refusing to overwrite it')
@@ -1708,7 +2550,7 @@ def merge_subtree(board, identity):
 
 
 def merge_signature(board, identity):
-    return {_archive_ticket(value[0], accepted=False)[0]['id']: value[0]
+    return {_archive_ticket(value[0], accepted=False)[0]['id']: _strip_history(value[0])
             for p, value in merge_subtree(board, identity).items() if p.endswith('.md')}
 
 
@@ -1719,7 +2561,7 @@ def merge_revision_signature(root, revision, identity):
     live = {_archive_ticket(text, accepted=False)[0]['id']
             for p, (text, _) in board.items() if p.endswith('.md')}
     while True:
-        additions = {i: record['content'] for i, record in history.items()
+        additions = {i: _strip_history(record['content']) for i, record in history.items()
                      if i not in live and i not in signature and
                      _archive_ticket(record['content'])[0]['parent'] in signature}
         if not additions:
@@ -1734,17 +2576,104 @@ def merge_board_plan(root, source, target, identity, retain=False):
     selected = merge_subtree(incoming, identity)
     old_selected = merge_subtree(before, identity)
     target_selected = merge_subtree(current, identity)
-    archived_target = not target_selected and archive_history(root, target).get(identity)
-    if target_selected != old_selected and target_selected != selected and not archived_target:
+    source_archives, target_archives = archive_history(root, source), archive_history(root, target)
+    archived_target = not target_selected and target_archives.get(identity)
+
+    def strip_subtree(subtree):
+        # Sidecar files are transition metadata; the acceptance signature compares
+        # only Markdown and ignores inline history. Sidecar divergence is handled
+        # by target_history_diverged(), so exclude sidecars here.
+        return {p: [_strip_history(v[0]), v[1]] for p, v in subtree.items()
+                if _sidecar_path_id(p) is None}
+
+    if (strip_subtree(target_selected) != strip_subtree(old_selected) and
+            strip_subtree(target_selected) != strip_subtree(selected) and not archived_target):
         fail('Target has conflicting ticket moves/edits in the selected container; reconcile explicitly first')
+
+    def subtree_history(subtree, archived_records):
+        sidecars, inline = {}, {}
+        owned = {}
+        containers = {}
+        for p, (text, _) in subtree.items():
+            if p.endswith('.md'):
+                tm, _ = _archive_ticket(text, accepted=False)
+                owned[_sidecar_path(PurePosixPath(p), tm['kind'], tm['id']).as_posix()] = tm['id']
+                if tm['kind'] in ('group', 'epic'):
+                    containers[tm['id']] = PurePosixPath(p).parent
+        live_ids = set(owned.values())
+        pending = {i: record for i, record in archived_records.items() if i not in live_ids}
+        while True:
+            found = False
+            for iid, record in list(pending.items()):
+                tm, _ = _archive_ticket(record['content'])
+                if tm['parent'] not in containers:
+                    continue
+                old_path = PurePosixPath(record['path'])
+                ticket = containers[tm['parent']] / 'done' / (
+                    old_path.parent.name if tm['kind'] in ('group', 'epic') else old_path.name)
+                if tm['kind'] in ('group', 'epic'):
+                    containers[iid] = ticket
+                    ticket /= 'README.md'
+                owned[_sidecar_path(ticket, tm['kind'], iid).as_posix()] = iid
+                del pending[iid]
+                found = True
+            if not found:
+                break
+        for p, (text, _) in subtree.items():
+            sid = _sidecar_path_id(p)
+            if sid is not None:
+                if owned.get(p) != sid:
+                    fail(f'Unknown ancillary history path on merge side: {p}; reconcile explicitly first')
+                sidecars[sid] = text
+            elif p.endswith('.md'):
+                iid = _ticket_path_id(p)
+                if iid:
+                    inline[iid] = _archive_ticket(text, accepted=False)[1]
+        return {iid: _migrate_inline_to_sidecar(inline.get(iid, ''), sidecars.get(iid))[1] or ''
+                for iid in inline.keys() | sidecars.keys()}
+
+    source_hist = subtree_history(selected, source_archives)
+    for record in source_archives.values():
+        if record['id'] not in source_hist and any(
+                part.startswith(identity + '-') for part in record['path'].split('/')):
+            if record.get('history_error'):
+                fail(record['history_error'])
+            source_hist[record['id']] = _migrate_inline_to_sidecar(
+                _archive_ticket(record['content'], accepted=False)[1], record.get('history'))[1] or ''
+
+    def target_history_diverged():
+        target_hist = subtree_history(target_selected, target_archives)
+        for record in target_archives.values():
+            if record['id'] not in target_hist and any(
+                    part.startswith(identity + '-') for part in record['path'].split('/')):
+                if record.get('history_error'):
+                    fail(record['history_error'])
+                target_hist[record['id']] = _migrate_inline_to_sidecar(
+                    _archive_ticket(record['content'], accepted=False)[1], record.get('history'))[1] or ''
+        for iid, t_lines in target_hist.items():
+            if not t_lines:
+                continue
+            s_lines = source_hist.get(iid, '')
+            if not s_lines.startswith(t_lines):
+                return True
+        return False
+
+    if target_history_diverged():
+        fail('Target has divergent history in the selected container; reconcile explicitly first')
+
     def outside(board):
         inside = merge_subtree(board, identity)
         return {p: v for p, v in board.items() if p not in inside}
 
     b, s, t = map(outside, (before, incoming, current))
     for relative in set(b) | set(s):
-        if s.get(relative) != b.get(relative) and s.get(relative) != t.get(relative):
-            if retain or t.get(relative) != b.get(relative):
+        def same(left, right):
+            if left is None or right is None:
+                return left == right
+            return _strip_history(left[0]) == _strip_history(right[0])
+        s_val, b_val, t_val = s.get(relative), b.get(relative), t.get(relative)
+        if not same(s_val, b_val) and not same(s_val, t_val):
+            if retain or not same(t_val, b_val):
                 fail(f'Source changes unrelated board state: {relative}; reconcile sibling/group moves first')
             if relative in s:
                 t[relative] = s[relative]
@@ -1797,6 +2726,17 @@ def merge_saved_descendants(root, items, archives, identity, container_path):
             if relative in saved:
                 fail(f'Duplicate archived destination: {relative}')
             saved[relative] = record['content']
+            if record.get('history_error'):
+                fail(record['history_error'])
+            sidecar = _sidecar_path(destination, cm['kind'], child)
+            existing_history = _read_sidecar(root, sidecar)
+            if existing_history is not None and existing_history != record.get('history', ''):
+                fail(f'Divergent archived sidecar: {sidecar}; reconcile explicitly first')
+            if record.get('history') is not None:
+                sidecar_rel = sidecar.relative_to(root).as_posix()
+                if sidecar_rel in saved:
+                    fail(f'Duplicate archived sidecar destination: {sidecar_rel}')
+                saved[sidecar_rel] = record['history']
             entries.append((child, destination, relative, record['content'], cm))
             del pending[child]
             found = True
@@ -1874,7 +2814,7 @@ def merge_command(root, items, archives, args):
         if retain and _git(root, 'merge-base', '--is-ancestor', source_head, target_head).returncode == 0:
             fail('This accepted epic is already integrated; reopen and re-approve it before another merge')
         previous = archive_history(root, target_head).get(identity)
-        if previous and previous['content'] == path.read_text(encoding='utf-8'):
+        if previous and _strip_history(previous['content']) == _strip_history(path.read_bytes().decode('utf-8')):
             fail('This accepted container is already merged and cleaned; reopen and re-approve it before another merge')
         selected = {i: value for i, value in items.items() if value[0].is_relative_to(path.parent)}
         if any(value[1]['status'] != 'done' for value in selected.values()):
@@ -1907,11 +2847,29 @@ def merge_command(root, items, archives, args):
             print(f'Restore {len(saved)} previously archived children before integration.')
             print(message, end='')
             return
+        tickets = {entry[2]: entry[3] for entry in entries}
+        if not retain:
+            stamp = _history_timestamp()
+            for relative, content in list(tickets.items()):
+                tm, tb = _archive_ticket(content)
+                sidecar = _sidecar_path(PurePosixPath(relative), tm['kind'], tm['id']).as_posix()
+                previous_history = saved.get(sidecar, board.get(sidecar, [None])[0])
+                tb, text = _migrate_inline_to_sidecar(tb, previous_history)
+                text = _append_sidecar_record(text, history_event('archived', 'done', timestamp=stamp))
+                content = '---\n' + json.dumps(tm, indent=2, ensure_ascii=False) + '\n---\n' + tb
+                tickets[relative] = content
+                if relative in saved:
+                    saved[relative] = content
+                    saved[sidecar] = text
+                    # A manual deletion may have left its owned sidecar live.
+                    board.pop(sidecar, None)
+                else:
+                    board[relative] = [content, board[relative][1]]
+                    board[sidecar] = [text, board.get(sidecar, ['', '100644'])[1]]
         data = dict(version=2, epic=identity, retain=retain, board=board, source_branch=source, source_head=source_head,
                     target_branch=target, target_before=target_head,
                     target_root=str(target_root) if target_root else None, owned=target_root is None,
-                    epic_path=path.parent.relative_to(root).as_posix(), saved=saved,
-                    tickets={entry[2]: entry[3] for entry in entries},
+                    epic_path=path.parent.relative_to(root).as_posix(), saved=saved, tickets=tickets,
                     stage='prepared', message=message)
         journal_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2002,7 +2960,8 @@ def merge_command(root, items, archives, args):
             if {value[0].relative_to(target_root).as_posix() for value in merged_items.values()} != set(data['tickets']):
                 fail('Merge result changed the approved ticket selection; journal retained')
             for relative, content in data['tickets'].items():
-                if (target_root / relative).read_bytes() != content.encode('utf-8'):
+                file_content = (target_root / relative).read_bytes().decode('utf-8')
+                if _strip_history(file_content) != _strip_history(content):
                     fail(f'Merge changed an approved ticket: {relative}; re-review it before integrating')
             validation, _ = commit_prepare(target_root, current, data['target_branch'], selection=merged_items,
                                            merging=data.get('retain', False))
@@ -2047,7 +3006,7 @@ def merge_command(root, items, archives, args):
                 selected = {i: value for i, value in current.items()
                             if value[0].is_relative_to(target_root / data['epic_path'])}
                 entries, units = commit_prepare(target_root, current, data['target_branch'], selection=selected)
-                message = commit_message(f'chore: archive completed container [{identity}]', entries)
+                message = commit_message(f'chore: archive completed container [{identity}]', entries, include_list=False)
                 with tempfile.TemporaryDirectory(prefix='work-cleanup-') as temporary:
                     private = Path(temporary) / 'index'
                     private.write_bytes(commit_index(target_root).read_bytes())
@@ -2132,8 +3091,21 @@ def install(source, target):
     print('Agent setup: use the project skills and project AGENTS.md.')
 
 
-def setup(source, bin_dir):
+def setup(source, bin_dir, completion=False, disable_completion=False, completion_command='work', completion_executable=None):
     """Expose this checkout's launcher without shell configuration or downloads."""
+    if completion or disable_completion:
+        action = 'enable' if completion else 'disable'
+        exe = completion_executable or completion_command
+        snippet = f'eval "$({shlex.quote(exe)} completion {shlex.quote(completion_command)})"'
+        print(f'To {action} Bash completion for {completion_command}:')
+        if completion:
+            print('  Add this line to your ~/.bashrc or another sourced file:')
+            print(f'    {snippet}')
+            print('  Then reload: source ~/.bashrc')
+        else:
+            print('  Remove this line from your shell configuration:')
+            print(f'    {snippet}')
+        return
     launcher = source / 'work'
     bin_dir = bin_dir.expanduser().absolute()
     command = bin_dir / 'work'
@@ -2148,6 +3120,374 @@ def setup(source, bin_dir):
         print(f'Add {bin_dir} to your PATH to run work from anywhere.')
 
 
+def _nearest_board_root(start):
+    """Find the nearest ancestor directory containing a .work board, or None."""
+    try:
+        start = start.resolve()
+    except OSError:
+        return None
+    for candidate in (start, *start.parents):
+        if (candidate / '.work').is_dir():
+            return candidate
+    return None
+
+
+def _completion_records(root):
+    """Load live tickets for completion; never fail or scan history."""
+    try:
+        return records(root)
+    except (ValueError, OSError):
+        return {}
+
+
+def _is_option_token(word):
+    """Distinguish CLI options from ID prefixes like S-1234abcd."""
+    return word.startswith('--') or word in ('-m',)
+
+
+def _shell_completion_words(line):
+    """Lex a literal Bash command prefix, without expansion.
+
+    COMP_WORDS cannot recover argument boundaries: default word breaks split
+    unquoted ':' and '=' inside paths as well as the '--root=' delimiter.
+    COMP_LINE retains those boundaries. Only unquoted whitespace separates our
+    words; quote/escape removal happens once, after preserving the boundaries.
+    Unsupported expansion/control syntax fails closed instead of selecting a
+    literal path that could differ from the argument Bash would execute.
+    """
+    words, word = [], []
+    started = False
+    quote = None
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                word.append(char)
+        elif char in ("'", '"') and (quote is None or char == quote):
+            quote = None if quote else char
+            started = True
+        elif char == '\\':
+            if i + 1 == len(line):
+                raise ValueError('Incomplete shell escape')
+            following = line[i + 1]
+            if quote is None or following in ('"', '\\', '`', '$', '\n'):
+                if following != '\n':
+                    word.append(following)
+                    started = True
+                i += 1
+            else:
+                word.append(char)
+                started = True
+        elif quote is None and char in ' \t\n':
+            if started:
+                words.append(''.join(word))
+                word = []
+                started = False
+        elif char in '$`' or (quote is None and char in ';&|<>(){}*?[]~'):
+            raise ValueError('Shell expansion/control syntax is not completed')
+        elif quote is None and char == '#' and not started:
+            raise ValueError('Shell comment is not completed')
+        else:
+            word.append(char)
+            started = True
+        i += 1
+    if quote is not None:
+        raise ValueError('Incomplete shell quote')
+    # Always include the current word (empty after an argument separator).
+    words.append(''.join(word))
+    return words
+
+
+def completion_line_candidates(line, cwd):
+    """Complete the raw line prefix before the cursor, never evaluating it."""
+    try:
+        words = _shell_completion_words(line)
+    except ValueError:
+        return []
+    return completion_candidates(words[1:], max(0, len(words) - 2), cwd)
+
+
+def _command_and_prefix(tokens):
+    """Return (command, command_index, prefix_options, explicit_root)."""
+    command = None
+    command_index = None
+    explicit_root = None
+    prefix = []
+    i = 0
+    while i < len(tokens):
+        word = tokens[i]
+        if word == '--root':
+            i += 1
+            if command is not None or i >= len(tokens):
+                raise ValueError('Missing explicit root')
+            value = tokens[i]
+            if not value or value.startswith('-'):
+                raise ValueError('Empty explicit root')
+            explicit_root = Path(value)
+            i += 1
+            continue
+        if word.startswith('--root='):
+            value = word[len('--root='):]
+            if command is not None or not value:
+                raise ValueError('Empty explicit root')
+            explicit_root = Path(value)
+            i += 1
+            continue
+        if _is_option_token(word):
+            prefix.append(word)
+            i += 1
+            continue
+        if command is None:
+            command = word
+            command_index = i
+        i += 1
+    return command, command_index, prefix, explicit_root
+
+
+def _value_option_context(before):
+    """Return the option whose value is being completed, or None."""
+    if not before:
+        return None
+    if before[-1] in VALUE_OPTIONS:
+        return before[-1]
+    if before[-1] == '' and len(before) > 1 and before[-2] in VALUE_OPTIONS:
+        return before[-2]
+    return None
+
+
+def _positional_index(tokens, command_index, cword):
+    """Count complete positional arguments after the command, skipping option values."""
+    if command_index is None:
+        return 0
+    index = 0
+    skip = False
+    for i, word in enumerate(tokens[command_index + 1:]):
+        if command_index + 1 + i >= cword:
+            break
+        if skip:
+            skip = False
+            continue
+        if word in VALUE_OPTIONS:
+            skip = True
+            continue
+        if word.startswith('--root=') or word.startswith('--status=') or word.startswith('--for='):
+            continue
+        if _is_option_token(word):
+            continue
+        index += 1
+    return index
+
+
+def _already_selected(tokens, command_index):
+    """Return IDs already selected on the command line for commit."""
+    selected = set()
+    if command_index is None:
+        return selected
+    skip = False
+    for word in tokens[command_index + 1:]:
+        if skip:
+            skip = False
+            continue
+        if word in VALUE_OPTIONS:
+            skip = True
+            continue
+        if word.startswith('--root='):
+            continue
+        if _is_option_token(word):
+            continue
+        if re.fullmatch(r'[GEST]-[0-9a-f]{8}', word):
+            selected.add(word)
+    return selected
+
+
+def _create_kind(tokens, command_index, cword):
+    """Return the kind argument of a create command if already typed."""
+    if command_index is None or tokens[command_index] != 'create':
+        return None
+    skip = False
+    for word in tokens[command_index + 1:cword]:
+        if skip:
+            skip = False
+            continue
+        if word in VALUE_OPTIONS:
+            skip = True
+            continue
+        if word.startswith('--root='):
+            continue
+        if _is_option_token(word):
+            continue
+        if word in KINDS:
+            return word
+    return None
+
+
+def completion_candidates(words, cword, cwd):
+    """Return candidate strings for the current completion word.
+
+    `words` contains already quote-removed arguments after the program name,
+    not Bash's word-break fragments (use completion_line_candidates for those);
+    `cword` is the index of the word being completed; `cwd` is the
+    directory from which to discover the nearest board. Completion is a
+    read-only operation: it never transitions tickets, appends history,
+    contacts a remote, or scans Git history.
+    """
+    if cword > len(words):
+        cword = len(words)
+    current = words[cword] if cword < len(words) else ''
+    before = words[:cword]
+    try:
+        command, command_index, _prefix, explicit_root = _command_and_prefix(before)
+    except ValueError:
+        return []
+    board_root = None
+    if explicit_root is not None:
+        try:
+            # A missing path or regular file must not resolve to an unrelated
+            # ancestor board. Existing subdirectories still select their board.
+            if not explicit_root.is_dir():
+                return []
+            board_root = root_at(explicit_root)
+        except (ValueError, OSError):
+            board_root = None
+    else:
+        board_root = _nearest_board_root(cwd)
+    items = _completion_records(board_root) if board_root else {}
+    # Completing the command word itself: suggest subcommands.
+    if command is not None and command_index == cword:
+        return [c for c in COMMANDS if c.startswith(current)]
+    # Completing an option value.
+    value_option = _value_option_context(before)
+    if value_option is not None:
+        if value_option == '--root':
+            return []
+        if value_option == '--status':
+            return [s for s in STATES if s.startswith(current)]
+        if value_option == '--for':
+            return [p for p in ('execute', 'commit') if p.startswith(current)]
+        if value_option == '--epic':
+            ids = [i for i, (_, m, _) in items.items() if m['kind'] == 'epic']
+            return [i for i in ids if i.startswith(current)]
+        if value_option == '--parent':
+            kind = _create_kind(words, command_index, cword)
+            if kind == 'epic':
+                parent_kinds = ('group',)
+            elif kind in ('story', 'task'):
+                parent_kinds = ('epic',)
+            elif kind == 'group':
+                return []
+            else:
+                parent_kinds = ('epic',)
+            ids = [i for i, (_, m, _) in items.items() if m['kind'] in parent_kinds]
+            return [i for i in ids if i.startswith(current)]
+        return []
+    # Option completion (current word starts with "-").
+    current_is_option = current.startswith('-') and not re.match(r'[GEST]-', current)
+    if current_is_option:
+        if command is None:
+            # Global options are only valid before a subcommand.
+            opts = ('--root',)
+        else:
+            opts = COMMAND_OPTIONS.get(command, ())
+        return [o for o in sorted(set(opts)) if o.startswith(current)]
+    # After a literal "--" prefix, the next word is still an option.
+    if before and before[-1] == '--':
+        if command is None:
+            opts = ('--root',)
+        else:
+            opts = COMMAND_OPTIONS.get(command, ())
+        return [o for o in sorted(set(opts)) if o.startswith(current)]
+    # No command yet: complete subcommands.
+    if command is None:
+        return [c for c in COMMANDS if c.startswith(current)]
+    positional = _positional_index(words, command_index, cword)
+    # Command-specific positional completion.
+    if command == 'create':
+        if positional == 0:
+            return [k for k in KINDS if k.startswith(current)]
+        return []
+    if command == 'commit':
+        selected = _already_selected(words, command_index)
+        ids = [i for i, (_, m, _) in items.items()
+               if m['status'] == 'implemented' and i not in selected]
+        return [i for i in ids if i.startswith(current)]
+    if command == 'done':
+        from_wip = '--from-wip' in _prefix
+        ids = [i for i, (_, m, _) in items.items()
+               if m['status'] == ('wip' if from_wip else 'review')
+               and (not from_wip or m['kind'] in ('story', 'task'))]
+        return [i for i in ids if i.startswith(current)]
+    if command == 'depend':
+        ids = [i for i, (_, m, _) in items.items()]
+        return [i for i in ids if i.startswith(current)]
+    if command == 'merge':
+        ids = [i for i, (_, m, _) in items.items() if m['kind'] in ('group', 'epic')]
+        return [i for i in ids if i.startswith(current)]
+    statuses = ID_COMMANDS.get(command)
+    if statuses is None:
+        ids = [i for i, (_, m, _) in items.items()]
+    else:
+        ids = [i for i, (_, m, _) in items.items() if m['status'] in statuses]
+    return [i for i in ids if i.startswith(current)]
+
+
+COMPLETION_SCRIPT = '''\
+# Bash completion for {cmd}.
+# Supported Bash versions: 4.2 and newer.
+# Generated by `work completion`; reload after toolkit updates.
+_work_complete() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    # Slice in Bash: COMP_POINT uses its locale's character indexing, which
+    # need not match Python's indexing (notably with multibyte paths).
+    local line="${{COMP_LINE:0:COMP_POINT}}"
+    local IFS=$'\\n'
+    local candidates
+    COMPREPLY=()
+    candidates=$({exe} complete --line "$line" 2>/dev/null)
+    if [ -n "$candidates" ]; then
+        COMPREPLY=($(compgen -W "$candidates" -- "$cur"))
+    fi
+}}
+complete -F _work_complete {cmd}
+'''
+
+
+def complete(args):
+    """Output completion candidates for the current command line."""
+    if args.line is not None:
+        candidates = completion_line_candidates(args.line, Path.cwd())
+    else:
+        candidates = completion_candidates(args.words, args.cword, Path.cwd())
+    for candidate in candidates:
+        print(candidate)
+
+
+def completion_command(args):
+    """Output a Bash completion script for the named command."""
+    exe = getattr(args, 'completion_executable', None)
+    if exe is None:
+        exe = str(Path(__file__).resolve().parents[2] / 'work')
+    print(COMPLETION_SCRIPT.format(exe=shlex.quote(exe), cmd=shlex.quote(args.command_name)))
+
+
+def history_command(root, items, archives, args):
+    """Print TSV without headers; wrap legacy sections losslessly, without writes."""
+    _, _, body, record = lookup(items, archives, args.id)
+    if record is None:
+        path, meta, body = items[args.id]
+        sidecar = _sidecar_path(path, meta['kind'], args.id)
+        text = _read_sidecar(root, sidecar)
+    else:
+        if record.get('history_error'):
+            fail(record['history_error'])
+        text = record.get('history')
+    _, text = _migrate_inline_to_sidecar(body, text)
+    if text:
+        print(text, end='')
+
+
 def main():
     parser = argparse.ArgumentParser(prog='work', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2158,6 +3498,9 @@ def main():
     sub.add_parser('init', help='Create an empty .work board in the project')
     p = sub.add_parser('setup', help='Expose work on PATH (keeps a link to this checkout)')
     p.add_argument('--bin-dir', type=Path, default=Path.home() / '.local' / 'bin', help='Launcher directory (default: ~/.local/bin)')
+    p.add_argument('--completion', action='store_true', help='Print instructions to enable Bash completion')
+    p.add_argument('--disable-completion', action='store_true', help='Print instructions to disable Bash completion')
+    p.add_argument('--completion-command', default=None, help='Command name in the completion snippet (default: invocation name)')
     p = sub.add_parser('install', help='Copy the toolkit and link project skills/commands')
     p.add_argument('target', type=Path, help='Existing project directory')
     p = sub.add_parser('create', help='Create a backlog ticket', epilog='Example: work create task "Add tests" --parent E-1234abcd')
@@ -2174,6 +3517,9 @@ def main():
     p.add_argument('--ready', action='store_true', help='Only backlog stories/tasks with accepted dependencies and backlog/WIP ancestors; not execution authorization')
     p = sub.add_parser('show', help='Display a live or archived ticket by ID')
     p.add_argument('id', help='Ticket ID')
+    p = sub.add_parser('history', help='Display a ticket\'s transition history (sidecar)',
+                       description='Print the recorded transition sidecar verbatim. Default show omits transition logs.')
+    p.add_argument('id', help='Ticket ID')
     sub.add_parser('check', help='Validate hierarchy, statuses, and dependencies')
     p = sub.add_parser('preflight', help='Read-only ticket, Git context, and execution checks',
                        description='Inspect branch/worktree, hierarchy, and execution gates without writes or Git setup.')
@@ -2187,9 +3533,14 @@ def main():
         p = sub.add_parser(command, help=descriptions[command], description=descriptions[command])
         p.add_argument('id', help='Ticket ID')
         p.add_argument('--dry-run', action='store_true', help='Preview the transition without changing tickets')
+        if command == 'start':
+            p.add_argument('--setup-branch', action='store_true',
+                           help='Create or check out a Git branch for a backlog epic or group before starting')
         if command == 'done':
             p.add_argument('--by', help='Recorded reviewer accepting the work (required)')
             p.add_argument('--evidence', help='Review/verification evidence (required)')
+            p.add_argument('--from-wip', action='store_true',
+                           help='Accept a WIP story or task with explicit interactive confirmation (skips review status)')
     p = sub.add_parser('assign', help='Set implementer and reviewer on unfinished work')
     p.add_argument('id', help='Ticket ID')
     p.add_argument('--implementer', required=True, help='Implementer name or role')
@@ -2211,13 +3562,66 @@ def main():
     p.add_argument('id', help='Approved, committed group or epic ID; uses recorded branch/base_branch')
     p.add_argument('--dry-run', action='store_true', help='Preview integration and cleanup without writes or network')
     p.add_argument('--recover', action='store_true', help='Resume the saved merge/cleanup without redoing a successful merge')
+    p = sub.add_parser('complete', help=argparse.SUPPRESS)
+    context = p.add_mutually_exclusive_group(required=True)
+    context.add_argument('--cword', type=int)
+    context.add_argument('--line')
+    p.add_argument('words', nargs='*')
+    p = sub.add_parser('completion', help='Print a Bash completion script',
+                       description='Print a Bash completion script. Add it to your shell configuration with eval.',
+                       epilog='Example: eval "$(work completion)"')
+    p.add_argument('command_name', nargs='?', default='work', help='Command name to complete (default: work)')
+    p.add_argument('--completion-executable', default=None, help='Absolute executable path used by the generated function (default: resolved invocation)')
     args = parser.parse_args()
     if args.command == 'list' and args.ready and args.status not in (None, 'backlog'):
         parser.error('--ready requires backlog (cannot combine with another --status)')
     if args.command == 'commit' and args.recover and (args.ids or args.message is not None or args.push or args.dry_run):
         parser.error('--recover cannot be combined with IDs, -m, --push, or --dry-run')
+    if args.command == 'complete':
+        complete(args); return
+    if args.command == 'completion':
+        completion_command(args); return
     if args.command == 'setup':
-        setup(TOOLKIT, args.bin_dir); return
+        invocation = os.environ.get('WORK_CLI_INVOCATION', sys.argv[0])
+        if args.completion_command:
+            cmd = args.completion_command
+            launcher = TOOLKIT / 'work'
+        else:
+            resolved = Path(invocation).resolve()
+            if resolved.name == 'work.py':
+                launcher = resolved.parents[2] / 'work'
+            else:
+                launcher = resolved
+            # Detect PATH invocation: a file named like the command in a PATH
+            # directory resolves to this launcher.
+            def _invoked_via_path(launcher):
+                target = launcher.resolve()
+                for p in os.environ.get('PATH', '').split(os.pathsep):
+                    if not p:
+                        continue
+                    candidate = Path(p).expanduser() / (Path(invocation).name or 'work')
+                    try:
+                        if candidate.resolve() == target:
+                            return True
+                    except OSError:
+                        continue
+                return False
+            on_path = _invoked_via_path(launcher)
+            if on_path or (os.sep not in invocation and not invocation.startswith(('.', '/'))):
+                cmd = Path(invocation).name or 'work'
+            else:
+                try:
+                    cmd = str(launcher.relative_to(Path.cwd()))
+                except ValueError:
+                    cmd = str(launcher)
+                if not cmd.startswith(('/', './', '../', '~')):
+                    cmd = './' + cmd
+        setup(TOOLKIT, args.bin_dir,
+              completion=args.completion,
+              disable_completion=args.disable_completion,
+              completion_command=cmd,
+              completion_executable=str(launcher))
+        return
     if args.command == 'install':
         install(TOOLKIT, args.target); return
     if args.command == 'init':
@@ -2230,7 +3634,7 @@ def main():
         if args.command == 'commit' and getattr(args, 'recover', False):
             commit_recover(root)
             return
-        if (root / '.work' / JOURNAL_NAME).exists() and args.command not in ('show', 'list', 'check'):
+        if (root / '.work' / JOURNAL_NAME).exists() and args.command not in ('show', 'history', 'list', 'check'):
             fail('A commit journal needs attention; run `work commit --recover` before further mutations')
         items = records(root)
         archives = Archives(root)
@@ -2246,11 +3650,15 @@ def main():
         elif args.command == 'show':
             path, _, _, record = lookup(items, archives, args.id)
             if record is None:
-                print(path.relative_to(root)); print(path.read_text(encoding='utf-8'))
+                print(path.relative_to(root)); print(_strip_history(path.read_bytes().decode('utf-8')))
             else:
                 print(f'archived: {record["path"]}')
                 print(f'commits: {", ".join(record["commits"])}')
-                print(record['content'])
+                print(_strip_history(record['content']))
+        elif args.command == 'history':
+            history_command(root, items, archives, args)
+        elif args.command == 'start' and args.setup_branch:
+            setup_branch_start(root, items, args, archives)
         elif args.command in ('start', 'review', 'done', 'reopen'):
             transition(root, items, args, archives)
         elif args.command in ('assign', 'depend'):
@@ -2274,7 +3682,7 @@ def main():
                 meta['depends_on'] = deps
             candidate = dict(items); candidate[args.id] = (path, meta, body)
             check(root, candidate, archives)
-            write(path, meta, body)
+            persist(root, items, args.id, meta, body)
             print(args.id)
         elif args.command == 'commit':
             commit_command(root, items, archives, args)

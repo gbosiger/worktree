@@ -57,6 +57,7 @@ Use the real IDs printed by `create` in place of the example IDs below:
 ```sh
 work create task "Search by title" --parent E-a1b2c3d4
 work show T-1234abcd       # Locate the Markdown; edit its criteria
+work history T-1234abcd    # Explicit transition TSV; ordinary reads exclude logs
 work preflight T-1234abcd  # Read-only context/gates; resolve blockers and decisions
 work start T-1234abcd
 # Implement and verify the change, then hand it off:

@@ -75,6 +75,115 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def target(self, identity):
         return Path(json.loads(work.merge_journal_path(self.root, identity).read_text())['target_root'])
 
+    def test_retained_epic_integration_does_not_record_archived_events(self):
+        self.prepare(0)
+        before = {i: self.run_work('history', i) for i in (self.group, self.epics[0], self.tasks[0])}
+        self.run_work('merge', self.epics[0])
+        self.git('checkout', 'release/next')
+        for identity in (self.epics[0], self.tasks[0]):
+            path, meta, body = work.records(self.root)[identity]
+            self.assertEqual(meta['status'], 'done')
+            self.assertIn('## Acceptance record', body)
+            self.assertNotIn('## History', body)
+            events = work.sidecar_history_lines(self.root, identity)
+            self.assertTrue(any('committed' in e for e in events), events)
+            self.assertFalse(any('archived' in e for e in events), events)
+            self.assertEqual(self.run_work('history', identity), before[identity])
+        self.assertEqual(self.run_work('history', self.group), before[self.group])
+
+    def test_retained_integration_preserves_crlf_prose_and_legacy_history(self):
+        task, epic = self.tasks[0], self.epics[0]
+        self.git('checkout', 'release/next')
+        path, meta, body = work.records(self.root)[task]
+        sidecar = work._sidecar_path(path, meta['kind'], task)
+        sidecar.unlink()
+        legacy = '## History\r\n\r\nunknown\trow  \r\nunknown\trow  \r\n\r\n'
+        prose = '## Handoff\r\n\r\nPreserve retained CRLF handoff.\r\n'
+        work.write(path, meta, body.replace('\n', '\r\n') + legacy + prose)
+        self.git('add', '.work')
+        self.git('commit', '-m', 'Adopt legacy CRLF ticket')
+        self.git('checkout', 'epic/alpha')
+        self.git('merge', '--ff-only', 'release/next')
+        self.prepare(0)
+        path, meta, _ = work.records(self.root)[task]
+        sidecar = work._sidecar_path(path, meta['kind'], task)
+        approved = path.read_bytes()
+        history = sidecar.read_bytes()
+        rows = history.decode().splitlines()
+        self.assertEqual(json.loads(rows[0].split('\t')[5]).encode(), legacy.encode())
+        self.run_work('merge', epic, '--dry-run')
+        self.run_work('merge', epic)
+        self.git('checkout', 'release/next')
+        path, meta, _ = work.records(self.root)[task]
+        self.assertEqual(path.read_bytes(), approved)
+        self.assertIn(prose.encode(), approved)
+        self.assertEqual(work._sidecar_path(path, meta['kind'], task).read_bytes(), history)
+        self.run_work('reopen', task)
+        path, meta, _ = work.records(self.root)[task]
+        self.assertIn(prose.encode(), path.read_bytes())
+        reopened = work._sidecar_path(path, meta['kind'], task).read_bytes()
+        self.assertTrue(reopened.startswith(history))
+        self.assertEqual(reopened.count(b'\tlegacy\t'), 1)
+        self.assertNotIn(b'\tarchived\t', reopened)
+        self.run_work('check')
+
+    def test_target_only_sidecar_edit_is_refused_even_with_identical_markdown(self):
+        self.prepare(0)
+        self.git('checkout', 'release/next')
+        path, meta, _ = work.records(self.root)[self.tasks[0]]
+        sidecar = work._sidecar_path(path, meta['kind'], self.tasks[0])
+        sidecar.write_text(sidecar.read_text() + 'unknown target-only event\n')
+        self.git('add', '.work')
+        self.git('commit', '-m', 'Supplementary target observation only')
+        target_head = self.git('rev-parse', 'HEAD')
+        self.git('checkout', 'epic/alpha')
+        before = self.snapshot()
+        for flags in (('--dry-run',), ()):
+            self.assertIn('divergent history', self.run_work('merge', self.epics[0], *flags, ok=False))
+            self.assertEqual(before, self.snapshot())
+            self.assertEqual(self.git('rev-parse', 'release/next'), target_head)
+
+    def test_merge_refuses_when_target_has_later_prose_after_history(self):
+        self.prepare(0)
+        self.git('checkout', 'release/next')
+        task_path = work.records(self.root)[self.tasks[0]][0]
+        content = task_path.read_text().rstrip('\n') + '\n\n## Reviewer notes\n\nTarget-only prose.\n'
+        task_path.write_text(content, encoding='utf-8', newline='')
+        self.git('add', '.work')
+        self.git('commit', '-m', 'Target reviewer notes')
+
+        def target_files():
+            return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                    for p in self.root.rglob('.work/**/*') if p.is_file()} | \
+                   {'app.txt': (self.root / 'app.txt').read_bytes()}
+
+        before = target_files()
+        self.git('checkout', 'epic/alpha')
+        self.assertIn('conflicting ticket moves', self.run_work('merge', self.epics[0], ok=False))
+        self.git('checkout', 'release/next')
+        self.assertEqual(before, target_files())
+
+    def test_merge_refuses_when_target_has_divergent_history(self):
+        self.prepare(0)
+        self.git('checkout', 'release/next')
+        self.run_work('start', self.tasks[0])
+        self.run_work('review', self.tasks[0])
+        self.run_work('start', self.tasks[0])
+        self.run_work('reopen', self.tasks[0])
+        self.git('add', '.work')
+        self.git('commit', '-m', 'Target transitions')
+
+        def target_files():
+            return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                    for p in self.root.rglob('.work/**/*') if p.is_file()} | \
+                   {'app.txt': (self.root / 'app.txt').read_bytes()}
+
+        before = target_files()
+        self.git('checkout', 'epic/alpha')
+        self.assertIn('divergent history', self.run_work('merge', self.epics[0], ok=False))
+        self.git('checkout', 'release/next')
+        self.assertEqual(before, target_files())
+
     def test_two_epics_then_final_group_and_base_only_restoration(self):
         self.prepare(0)
         source = self.git('rev-parse', 'HEAD')
@@ -106,11 +215,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.run_work('check', root=clone)
         for identity in (self.group, self.epics[0], self.tasks[0]):
             self.assertIn('Acceptance record', self.run_work('show', identity, root=clone))
+            history = self.run_work('history', identity, root=clone)
+            self.assertEqual(history.count('\tcreated\t'), 1)
+            self.assertEqual(history.count('\tcommitted\t'), 1)
+            self.assertEqual(history.count('\tarchived\t'), 1)
         self.run_work('reopen', self.tasks[0], root=clone)
         items = work.records(clone)
         self.assertEqual(items[self.group][1]['status'], 'wip')
         self.assertEqual(items[self.epics[0]][1]['status'], 'wip')
         self.assertEqual(items[self.tasks[0]][1]['status'], 'backlog')
+        for identity, target in ((self.group, 'wip'), (self.epics[0], 'wip'), (self.tasks[0], 'backlog')):
+            rows = self.run_work('history', identity, root=clone).splitlines()
+            self.assertEqual(rows[-1].split('\t')[2:5], ['reopened', 'done', target])
+        sibling = self.run_work('history', self.tasks[1], root=clone)
+        self.assertNotIn('\treopened\t', sibling)
         dependent = self.run_work('create', 'task', 'Archived prerequisite', '--parent', self.epics[0], root=clone)
         self.run_work('depend', dependent, self.tasks[1], root=clone)
         self.run_work('start', dependent, root=clone)
@@ -252,8 +370,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_intermediate_materializes_old_leaf_and_rejects_duplicate(self):
         self.prepare(0)
-        path = work.records(self.root)[self.tasks[0]][0].relative_to(self.root).as_posix()
-        self.git('rm', path)
+        task_path, task_meta, _ = work.records(self.root)[self.tasks[0]]
+        self.git('rm', task_path.relative_to(self.root).as_posix())
+        # Leave the owned sidecar live: archive lookup must use the parent tree.
         self.git('commit', '-m', 'Earlier leaf archive')
         self.run_work('merge', self.epics[0])
         self.assertIn('already integrated', self.run_work('merge', self.epics[0], ok=False))

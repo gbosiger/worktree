@@ -1,6 +1,9 @@
-# Planned terminal workflows
+# Terminal workflow requirements
 
-These are backlog requirements for Bash completion, ticket history, and two explicit lifecycle shortcuts. The current CLI behavior is described in [Lifecycle](../LIFECYCLE.md) and [Git workflow](../GIT.md).
+These requirements cover Bash completion, ticket history, and two explicit
+lifecycle shortcuts. The current CLI behavior is described in
+[Lifecycle](../LIFECYCLE.md) and [Git workflow](../GIT.md); repeatable verification
+and explicit gaps are in the [terminal walkthrough](../TERMINAL_WALKTHROUGH.md).
 
 ## Bash completion
 
@@ -12,7 +15,13 @@ Read the board without running transitions, evaluating shell data, contacting a 
 
 ## History format
 
-Design a separate, editable Markdown section associated with the immutable ID. Specify event syntax, versioning, timezone and precision (UTC proposed), and stable order for tied or backward clocks. Decide how to represent creation and which kinds besides stories and epics use the log. Distinguish missing history from a known initial state.
+Use tracked per-ticket `.history/.ID.history` sidecars, not inline logs (user
+correction, S-a0efd326). Default ticket reads exclude history; explicit
+`work history ID` reads live/archived logs. Specify TSV syntax, versioning,
+timezone/precision, placement for all four kinds, and row order for tied/backward
+clocks. Preserve old inline sections losslessly without invented timestamps;
+see [current contract](../FORMAT.md#ticket-state-history). Distinguish missing
+history from a known initial state.
 
 Give examples for start, return from review, acceptance into implemented, commit into done, archive restoration, and reopening accepted ancestors. Container moves alone do not change descendant states. Describe malformed logs, manual edits, older tickets/toolkits, and incompatible draft changes. Keep existing acceptance evidence valid. No reconstructed timestamps or playback UI.
 
@@ -41,3 +50,9 @@ While implementing completion and history, compare the code needed to find candi
 ## Verification
 
 On disposable boards, walk through Bash setup, nested directories, explicit roots, refreshed suggestions, review returns, acceptance, commit, and archive reopening. Exercise ordinary and opt-in acceptance and branch setup, including two sibling epics, existing branches, cancellation, and recovery. Check read-only actions leave history untouched. Record supported versions, commands, limitations, full suite and board-check results.
+
+For both standalone-epic and final-group integration, assert the cleanup message
+is exactly one line, `chore: archive completed container [ID]`, naming only the
+container. Assert the preceding integration commit still contains
+`## Completed tickets` and every completed ID; short cleanup must not erase the
+durable integration summary.

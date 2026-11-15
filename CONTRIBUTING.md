@@ -26,6 +26,12 @@ CONVENTION.md index. Keep historical changes in CHANGELOG.md, not ordinary
 skill context. Describe the supported first-release contract rather than
 requiring users to follow prototype migration steps.
 
+For completion, state writes, or archive preservation, start with the
+[runtime code map and module-layout decision](docs/MODULE_LAYOUT.md).
+The [terminal workflow lab](docs/TERMINAL_WALKTHROUGH.md) exercises checkout and
+installed launchers, real TTY acceptance, sidecar archive/reopen, branch setup,
+and the maintained parallel-worktree examples on disposable repositories.
+
 Use the .work board for substantial changes. Commit messages retain the item ID.
 Bug reports and public contributions may also use GitHub issues/PRs; maintainers
 can translate accepted work into local tickets without requiring every visitor

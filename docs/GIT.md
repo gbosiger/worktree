@@ -38,8 +38,286 @@ Branch creation, checkout, worktree creation, stash, relocation, commits, mergin
 and publication are explicit Git actions. An implementation request does not
 authorize setup mutations, and commit authorization is not push authorization.
 Status commands never switch branches, stage, commit, push, or merge.
+`work start ID --setup-branch` is the one explicit opt-in that authorizes a
+bounded local branch switch for a backlog epic or group; see [Branch setup on
+start](#branch-setup-on-start). Plain `work start` and every other
+status/review command keep their non-Git default.
 `work merge ID` is explicit authorization for its documented local integration
 and target-worktree setup, not acceptance or publication.
+
+## Branch setup on start
+
+For a backlog epic or group, `work start ID --setup-branch` proposes a branch
+and base, then creates/checks out the branch before starting only that
+container. It is an explicit opt-in: ordinary starts, review returns, leaf
+tickets, and other status commands still never switch branches.
+
+- Proposals honor a recorded `branch`/`base_branch`, otherwise a WIP parent
+  group's recorded branch and a default derived from the repository's actual
+  local default (a local `refs/remotes/origin/HEAD` first, then the repository's
+  own `init.defaultBranch`, then a lone `main`/`master`), refusing real ambiguity and never
+  guessing or fetching. A known default whose local branch is missing is refused
+  with guidance rather than silently substituted by another branch.
+  A recorded child base that conflicts with a WIP parent group's recorded branch
+  is refused rather than silently bypassing group setup; a missing group branch
+  is explained and refused.
+- Only a completed setup records actual targets and starts the item. A
+  `--dry-run` prints the proposal and changes no files, index, refs, or objects.
+- Setup refuses dirty work, detached HEAD, non-Git requests, missing/option-like
+  branch/base names (names starting with `-` are rejected to prevent Git option
+  injection), other-worktree conflicts, and blocked ancestors/dependencies.
+- The board is branch-local, so after a switch the command re-reads and
+  revalidates the complete target-board ancestry, dependencies, and recorded
+  targets before writing. A changed/ineligible target is refused without
+  overwriting it or its history.
+- A failed switch can still change Git: the command records whether the proposed
+  ref existed before the attempt, then reports the observed resulting HEAD (still
+  on the source, on the target, an unexpected branch, or detached) and whether the
+  target ref is newly created, pre-existing, or absent, with safe recovery guidance
+  (e.g. `git checkout <source>`) that resets, deletes, and rolls back nothing
+  automatically. It never infers branch creation from HEAD alone; if HEAD cannot
+  be inspected it says so and points to manual checks. Refusals and dry runs
+  append no history.
+
+## Two sibling epics in separate worktrees
+
+Use one worktree for the WIP group branch and one for each epic branch. A branch
+can be checked out in **only one worktree**: inspect `git worktree list` before
+setup, use its existing directory if already checked out, and never bypass the
+guard with `--force`. Separate terminals do not provide isolation by themselves.
+
+These are three different operations:
+
+- `work start ID` changes only ticket state in the current checkout. It creates
+  neither a branch nor a worktree.
+- `work start ID --setup-branch` explicitly creates/checks out a branch for a
+  backlog group/epic **in the current worktree**, then starts that container.
+  It does **not** create another worktree. Do not use it in the group worktree
+  to set up parallel epic work; it would switch that worktree away from the group.
+  It also refuses a branch already checked out elsewhere.
+- `git worktree add -b BRANCH DIRECTORY BASE` creates a separate checkout on a
+  new branch based on `BASE`, without starting any tickets. For an existing,
+  unoccupied branch use `git worktree add DIRECTORY BRANCH` (no `-b`).
+
+### Disposable setup and ownership
+
+The following Bash blocks run in order in one shell (Python 3.10+ and Git
+required). They create a **new disposable repository**, not branches in the
+toolkit checkout. All commits/merges below are local and explicitly requested;
+there is no push or remote. The two sample epics each deliver one text file, with
+no child tickets. Real epics still need their own implementation, child completion,
+and independent review; this lab only demonstrates the mechanics.
+
+Start in the **toolkit checkout** to capture its absolute launcher path. The
+`work` function explicitly targets the current project directory, not the
+toolkit's own board. In an installed project, instead run `./.workkit/work`
+from **each worktree's project root**; `./work` exists only in a toolkit checkout.
+Commit the installed `.workkit/` and its setup files before branching so each new
+worktree contains that pinned launcher (see [installation](INSTALLATION.md)).
+Do not assume a relative launcher in the group directory will work from an epic
+directory. Keep the exported IDs/paths when moving between terminals.
+
+```sh
+set -eu
+TOOLKIT=$(pwd -P)                     # toolkit checkout, before changing directory
+test -x "$TOOLKIT/work"
+mkdir -p /tmp/opencode
+LAB=$(mktemp -d /tmp/opencode/worktree-siblings.XXXXXX)
+export TOOLKIT LAB
+work() { "$TOOLKIT/work" --root . "$@"; }
+git init -b main "$LAB/group"
+cd "$LAB/group"                       # group worktree (initially main)
+# Identity/signing settings apply only to this disposable repository.
+git config user.name "Worktree Demo"
+git config user.email "worktree-demo@example.invalid"
+git config commit.gpgsign false
+git commit --allow-empty -m "Initialize disposable worktree demo"
+work init
+GROUP=$(work create group "Sibling worktree demo")
+ALPHA=$(work create epic "Alpha file" --parent "$GROUP")
+BETA=$(work create epic "Beta file" --parent "$GROUP")
+export GROUP ALPHA BETA
+printf 'Group: %s\nAlpha: %s\nBeta: %s\nLab: %s\n' "$GROUP" "$ALPHA" "$BETA" "$LAB"
+work assign "$GROUP" --implementer demo-integrator --reviewer demo-reviewer
+work assign "$ALPHA" --implementer demo-alpha --reviewer demo-reviewer
+work assign "$BETA" --implementer demo-beta --reviewer demo-reviewer
+```
+
+Record branch/base targets and concrete criteria **before epic preflight**. This
+edits only the three freshly generated lab templates; existing project tickets
+should be edited in place without replacing their prose or losing history.
+Creation has already written `.history/` sidecars: leave them intact and stage
+them with `.work` throughout.
+
+```sh
+# Still in $LAB/group.
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+specs = [
+    (os.environ["GROUP"], "group/demo", "main", "Both epic files are integrated."),
+    (os.environ["ALPHA"], "epic/alpha", "group/demo", "alpha.txt contains alpha."),
+    (os.environ["BETA"], "epic/beta", "group/demo", "beta.txt contains beta."),
+]
+for identity, branch, base, criterion in specs:
+    path, = Path(".work").rglob(f"{identity}-*/README.md")
+    _, header, _ = path.read_text().split("---", 2)
+    meta = json.loads(header)
+    meta.update(branch=branch, base_branch=base)
+    body = f'# {meta["title"]}\n\n## Acceptance criteria\n\n- [ ] {criterion}\n'
+    path.write_text("---\n" + json.dumps(meta, indent=2) + "\n---\n" + body)
+PY
+work check
+git add .work
+git commit -m "docs: prepare sibling demo board [$GROUP]"
+git switch -c group/demo
+work preflight "$GROUP"               # group/demo -> main; backlog group
+work start "$GROUP"                   # plain start; no Git switch
+git add .work
+git commit -m "docs: start demo group [$GROUP]"
+git worktree list
+git worktree add -b epic/alpha "$LAB/alpha" group/demo
+git worktree add -b epic/beta "$LAB/beta" group/demo
+git worktree list
+```
+
+Both epics branch from the same committed **WIP group** snapshot. The group
+worktree remains on `group/demo`; do not switch it to either epic branch. Missing
+branches would block execution preflight, so explicit Git setup precedes the
+execution gate. A passing gate still requires authorized roles and scope.
+
+### Work in the matching epic directory
+
+```sh
+cd "$LAB/alpha"
+work preflight "$ALPHA"               # epic/alpha -> group/demo; group WIP
+work start "$ALPHA"                   # start only Alpha
+
+cd "$LAB/beta"
+work preflight "$BETA"                # epic/beta -> group/demo; group WIP
+work start "$BETA"                    # start only Beta
+```
+
+Stop on `BLOCKED` or unexplained dirty paths; resolve ownership, then rerun
+preflight. Run each epic's edits, tests, review transitions, staging, commits,
+and `work merge` from **its own directory**, never its sibling's or the group's.
+Each terminal needs the same launcher/ID variables above if using separate shells.
+
+Ticket state is **branch-local, not live-synchronized**. Both epic worktrees
+initially see their sibling in backlog, even after the other terminal starts it.
+The group worktree also sees backlog epics until integration. Do not “fix” these
+snapshots by copying tickets or status folders. Designate one owner per branch
+and selected ticket; never concurrently edit the same branch/ticket (including
+its history sidecar), even through different tools. A common group ancestor is
+not permission to change it independently from both epic worktrees.
+
+The next two blocks finish the tiny lab deliverables. Check only the stated
+criterion after running its test. The reviewer portion belongs to the assigned
+reviewer **after actual review**; the `demo-reviewer` name is a demonstration
+role, not evidence that a separate person reviewed the work.
+
+```sh
+cd "$LAB/alpha"
+work preflight "$ALPHA"               # own WIP move is expected dirty work
+printf 'alpha\n' > alpha.txt
+test "$(cat alpha.txt)" = alpha
+python3 - <<'PY'
+import os
+from pathlib import Path
+path, = Path(".work").rglob(f'{os.environ["ALPHA"]}-*/README.md')
+text = path.read_text()
+assert "- [ ] alpha.txt contains alpha." in text
+path.write_text(text.replace("- [ ] alpha.txt contains alpha.",
+                             "- [x] alpha.txt contains alpha."))
+PY
+work review "$ALPHA"
+# Reviewer: inspect alpha.txt and the selected ticket; repeat the stated test.
+test "$(cat alpha.txt)" = alpha
+work done "$ALPHA" --by demo-reviewer --evidence "Lab check: alpha.txt contains alpha"
+git diff --check
+work preflight "$ALPHA" --for commit
+git add .work alpha.txt               # includes moved tickets AND history sidecars
+git diff --cached                    # inspect exactly what will be committed
+work preflight "$ALPHA" --for commit
+work commit "$ALPHA" --dry-run
+work commit "$ALPHA"                  # accepted epic becomes committed done
+# Integration target must be clean; do not discard/stash someone else's work.
+test -z "$(git -C "$LAB/group" status --porcelain)"
+work merge "$ALPHA" --dry-run
+work merge "$ALPHA"                   # no-ff into group/demo; retain done tree
+```
+
+Serialize integrations: do not edit the group worktree or integrate Beta while
+Alpha's merge is running. If the target has unrelated changes, stop and have
+their owner finish or safely relocate them under explicit authorization.
+`work merge` reuses a clean existing target worktree (here `$LAB/group`), or
+creates an isolated temporary target if none exists. It leaves the source epic
+checkout on its branch. For conflicts/failures use the
+[integration journal/recovery instructions](#integrate-a-container), not a reset.
+
+Beta can finish from its original snapshot; it does **not** need a hand-copied
+Alpha tree or a preliminary merge of the group into its branch:
+
+```sh
+cd "$LAB/beta"
+work preflight "$BETA"                # Beta WIP; Alpha still backlog HERE
+printf 'beta\n' > beta.txt
+test "$(cat beta.txt)" = beta
+python3 - <<'PY'
+import os
+from pathlib import Path
+path, = Path(".work").rglob(f'{os.environ["BETA"]}-*/README.md')
+text = path.read_text()
+assert "- [ ] beta.txt contains beta." in text
+path.write_text(text.replace("- [ ] beta.txt contains beta.",
+                             "- [x] beta.txt contains beta."))
+PY
+work review "$BETA"
+# Reviewer: inspect beta.txt and the selected ticket; repeat the stated test.
+test "$(cat beta.txt)" = beta
+work done "$BETA" --by demo-reviewer --evidence "Lab check: beta.txt contains beta"
+git diff --check
+work preflight "$BETA" --for commit
+git add .work beta.txt
+git diff --cached
+work preflight "$BETA" --for commit
+work commit "$BETA" --dry-run
+work commit "$BETA"
+test -z "$(git -C "$LAB/group" status --porcelain)"
+work merge "$BETA" --dry-run
+work merge "$BETA"                    # retain Beta AND already-landed Alpha
+
+cd "$LAB/group"                       # inspect integrated state on group/demo
+work check
+work show "$GROUP"                    # remains WIP, not implicitly accepted
+work show "$ALPHA"                    # done, retained inside WIP group
+work show "$BETA"                     # done, retained inside WIP group
+work history "$ALPHA"                 # includes creation through commit
+work history "$BETA"
+test "$(cat alpha.txt)" = alpha
+test "$(cat beta.txt)" = beta
+git log --oneline --merges -2         # two explicit two-parent integrations
+git merge-base --is-ancestor epic/alpha group/demo
+git merge-base --is-ancestor epic/beta group/demo
+test -z "$(git status --porcelain)"
+```
+
+The merge reconciles the selected epic while preserving target-side group and
+sibling lifecycle state. History sidecars travel with the retained records;
+never delete/truncate them or copy only Markdown to force a merge. Divergent
+selected-ticket content/history requires explicit reconciliation, not overwriting.
+Alpha's original checkout still has its old Beta snapshot, and Beta still has
+its old Alpha snapshot: integration does not synchronize source worktrees.
+
+Stop here with the group WIP. Only after all group work is independently reviewed,
+explicitly accepted, and committed on `group/demo` should `work merge "$GROUP"`
+perform final-base squash integration and separate cleanup on `main`. Do **not**
+redirect grouped epics to `main`, clean up their individual retained trees, or
+copy done tickets onto the group as a substitute for merge ancestry. See
+[Integrate a container](#integrate-a-container) for the retained policy and final
+group gate. No step implicitly pushes, deletes branches, or removes worktrees.
 
 ## Commit messages
 
@@ -85,6 +363,14 @@ index, refs, or objects. Hooks and signing are honored; modifying hooks are
 outside the supported transaction contract. Unexpected results retain the
 journal rather than resetting refs or discarding concurrent work.
 
+Tracked `.history/.ID.history` sidecars are owned lifecycle files, not arbitrary
+ancillary data. Stage them with `.work`; the exact owned paths and regular-file
+bytes are validated like tickets. Commit journals include their bytes/modes for
+rollback and recovery. Container moves carry them; final integration saves archive
+events in the pre-cleanup tree. Fresh base-only clones can explicitly read history
+and restore it on reopen. See [FORMAT.md](FORMAT.md#ticket-state-history) for
+lossless legacy migration and divergent-history refusal/reconciliation.
+
 `--push` requires a configured upstream. It never force-pushes, publishes extra
 tags, recurses into submodules, or uses mirror remotes. If push fails, the local
 commit remains successful; retry `git push`, not `work commit`.
@@ -96,7 +382,8 @@ interruption, inspect any stale `.work/.lock`, then use `work commit --recover`
 alone. Recovery verifies the exact commit, preserves concurrent edits, and never
 creates a commit or rewinds a ref. The same recovery command handles cleanup
 transactions used by merge; unknown journal formats require manual recovery.
-Pending commit journals block mutations, while readable boards still permit show/list/check.
+Pending commit journals block mutations, while readable boards still permit
+show/history/list/check.
 
 ## Integrate a container
 

@@ -1,6 +1,10 @@
 # Lifecycle and acceptance
 
 `backlog -> wip -> review -> implemented -> done`. Review can return to WIP with `start`.
+State-transition recording appends events to tracked per-ticket sidecars, not
+ticket Markdown. Default `show` excludes logs; use `work history ID` explicitly.
+See [Ticket state history](FORMAT.md#ticket-state-history) for TSV syntax,
+lossless legacy migration, placement, and archive/recovery semantics.
 `work done ID --by REVIEWER --evidence TEXT` records acceptance into `implemented/`.
 That is the queue used to generate the next commit message. `work commit` commits
 selected implemented tickets and moves them to retained `done/`; it does not delete
@@ -22,6 +26,13 @@ selects the current epic's backlog stories/tasks; `--epic ID` selects an explici
 epic. `list --ready` filters that backlog by accepted dependencies (including
 ancestor dependencies) and backlog/WIP ancestor statuses. Readiness is computed,
 not another stored status, and does not replace authoring judgment or preflight.
+
+Ordinary `start` only moves the ticket between status folders; it never switches
+branches. The explicit `work start ID --setup-branch` opt-in additionally
+creates or checks out a branch for a backlog epic or group before starting it,
+as documented in [GIT.md](GIT.md#branch-setup-on-start). That is the sole
+status command that performs a Git switch, and it is bounded to proposing a
+branch/base, refusing conflicts, and recording only what actually succeeded.
 
 ## Dependencies
 
@@ -78,6 +89,14 @@ The `done` command (acceptance into implemented) requires review status, checked
 unchecked list items using `-`, `*`, `+`, or numbered markers such as `1.` and
 `1)`, including indented items. Checked items use `[x]` or `[X]`.
 
+A reviewer may use `work done ID --by REVIEWER --evidence TEXT --from-wip` to
+accept a WIP story or task directly into `implemented` with explicit interactive
+confirmation. The opt-in warns which ticket and review handoff are being skipped
+and requires the exact ticket ID as confirmation; it is only available for
+stories and tasks, and noninteractive use is refused. All ordinary acceptance
+criteria still apply, including checked items, matching reviewer, evidence,
+completed dependencies, and completed children.
+
 This records an assertion, not authenticated identity or proof that a test
 passed. Humans and agents remain responsible for accurate evidence. Do not
 auto-check criteria. A script cannot judge the value or completeness of a spec.
@@ -105,6 +124,9 @@ models/sessions; do not mark done or start dependent implementation meanwhile.
 Only an explicit request for the full implementation -> review -> completion
 cycle waives this default pause. A model switch alone does not perform a review:
 the reviewer still checks the actual diff, criteria, and verification evidence.
+The CLI's `--from-wip` opt-in is a human reviewer shortcut, not an agent
+auto-accept mechanism; an agent may only use it when explicitly directed by the
+user after the reviewer has actually checked the work.
 This is a skill/workflow rule, not a new metadata field or CLI-enforced approval.
 
 Individual writes are atomic; multi-file moves are not transactional. After an

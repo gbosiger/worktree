@@ -94,7 +94,11 @@ class RetainedWorkflowTests(unittest.TestCase):
         path, meta, after = work.records(self.root)[self.task]
         self.assertEqual(meta['status'], 'done')
         self.assertEqual(path.parent.name, 'done')
-        self.assertEqual(body, after)
+        self.assertTrue(after.startswith(body.rstrip('\n')))
+        self.assertNotIn('## History', after)
+        committed = [e for e in work.sidecar_history_lines(self.root, self.task) if 'committed' in e]
+        self.assertEqual(len(committed), 1, committed)
+        self.assertIn('from implemented to done', committed[0])
         self.assertEqual(self.git('rev-list', '--count', f'{head}..HEAD'), '1')
         self.assertIn(self.task, self.git('log', '-1', '--format=%B'))
         self.assertEqual(self.git('show', 'HEAD:app.txt'), 'staged')
@@ -145,6 +149,10 @@ class RetainedWorkflowTests(unittest.TestCase):
         self.approve(self.task)
         self.git('add', '.work')
         before = work.records(self.root)[self.task][0].read_bytes()
+        task_path, task_meta, _ = work.records(self.root)[self.task]
+        sidecar = work._sidecar_path(task_path, task_meta['kind'], self.task)
+        sidecar.chmod(0o644)
+        before_sidecar = sidecar.read_bytes()
         index = (self.root / '.git/index').read_bytes()
         hook = self.root / '.git/hooks/pre-commit'
         hook.write_text('#!/bin/sh\nexit 1\n')
@@ -153,6 +161,8 @@ class RetainedWorkflowTests(unittest.TestCase):
         path, meta, _ = work.records(self.root)[self.task]
         self.assertEqual(meta['status'], 'implemented')
         self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(sidecar.read_bytes(), before_sidecar)
+        self.assertEqual(sidecar.stat().st_mode & 0o777, 0o644)
         self.assertEqual((self.root / '.git/index').read_bytes(), index)
         self.assertFalse((self.root / '.work/.commit-journal.json').exists())
 
@@ -228,6 +238,13 @@ class RetainedWorkflowTests(unittest.TestCase):
                         work.retained_apply(self.root, 'feature/example', before, after, message)
                 self.run_work('commit', '--recover')
                 self.assertEqual(work.records(self.root)[self.task][1]['status'], 'done' if published else 'implemented')
+                expected = after if published else before
+                for relative in before.keys() | after.keys():
+                    file = self.root / relative
+                    if relative not in expected:
+                        self.assertFalse(file.exists(), relative)
+                    else:
+                        self.assertEqual((file.read_bytes(), file.stat().st_mode & 0o777), expected[relative])
 
     def test_merge_preserves_parent_snapshot_and_automatically_cleans_once(self):
         self.prepare_epic()
@@ -243,6 +260,23 @@ class RetainedWorkflowTests(unittest.TestCase):
         self.assertEqual(self.git('merge-base', '--is-ancestor', self.source_head, 'main', ok=False).returncode, 1)
         self.assertEqual(work.records(self.root)[self.task][1]['status'], 'done')
         self.assertIn('already merged and cleaned', self.run_work('merge', self.epic, ok=False))
+
+    def test_merge_cleanup_names_epic_without_ticket_list_and_integration_lists_tickets(self):
+        self.prepare_epic()
+        self.run_work('merge', self.epic)
+        integration, cleanup = self.git('rev-list', '--reverse', f'{self.base}..main').splitlines()
+        integration_msg = self.git('log', '-1', '--format=%B', integration)
+        cleanup_msg = self.git('log', '-1', '--format=%B', cleanup)
+        self.assertIn('## Completed tickets', integration_msg)
+        self.assertIn(self.epic, integration_msg)
+        self.assertIn(self.task, integration_msg)
+        self.assertIn(f'chore: archive completed container [{self.epic}]', cleanup_msg)
+        self.assertNotIn('## Completed tickets', cleanup_msg)
+        self.assertNotIn(self.task, cleanup_msg)
+        self.assertIn('Acceptance record', self.run_work('show', self.task))
+        self.run_work('reopen', self.task)
+        self.assertEqual(work.records(self.root)[self.task][1]['status'], 'backlog')
+        self.assertEqual(work.records(self.root)[self.epic][1]['status'], 'wip')
 
     def test_fresh_main_only_clone_can_show_and_reopen_without_feature_history(self):
         self.prepare_epic()
@@ -263,7 +297,9 @@ class RetainedWorkflowTests(unittest.TestCase):
         work.persist(self.root, work.records(self.root), old, dict(meta, status='done'), body)
         self.git('add', '.work')
         self.git('commit', '-m', 'Old accepted snapshot')
-        work.records(self.root)[old][0].unlink()
+        old_path, old_meta, _ = work.records(self.root)[old]
+        old_path.unlink()
+        # A normal manual deletion need not delete the supplementary sidecar.
         self.git('add', '-u')
         self.git('commit', '-m', 'Old archival')
         self.prepare_epic()
@@ -281,15 +317,26 @@ class RetainedWorkflowTests(unittest.TestCase):
     def test_standalone_merge_keeps_nonconflicting_unrelated_board_additions(self):
         other = self.run_work('create', 'epic', 'Separate planned feature')
         self.prepare_epic()
+        other_file, other_meta, _ = work.records(self.root)[other]
+        sidecar = work._sidecar_path(other_file, other_meta['kind'], other)
+        original_history = sidecar.read_text()
         other_path = work.records(self.root)[other][0].relative_to(self.root).as_posix()
         content = (self.root / other_path).read_text()
         self.run_work('merge', self.epic)
         self.assertEqual(self.git('show', f'main:{other_path}'), content.rstrip())
+        self.assertEqual(self.git('show', f'main:{sidecar.relative_to(self.root).as_posix()}'), original_history.rstrip())
         self.assertEqual(set(work.archive_history(self.root, 'main')), {self.epic, self.task})
 
     def test_reapproved_standalone_followup_can_restore_a_cleaned_tree(self):
         self.prepare_epic()
         self.run_work('merge', self.epic)
+        # Final integration leaves the source unchanged. Explicitly import its
+        # supplementary archive observations before appending a follow-up cycle.
+        archived = work.archive_history(self.root, 'main')
+        for identity in (self.epic, self.task):
+            path, meta, _ = work.records(self.root)[identity]
+            sidecar = work._sidecar_path(path, meta['kind'], identity)
+            sidecar.write_text(archived[identity]['history'], encoding='utf-8')
         self.run_work('reopen', self.task)
         self.approve(self.task)
         self.run_work('review', self.epic)
@@ -307,10 +354,93 @@ class RetainedWorkflowTests(unittest.TestCase):
         hook.chmod(0o755)
         self.assertIn('git commit failed', self.run_work('merge', self.epic, ok=False))
         self.assertEqual(self.git('rev-list', '--count', f'{self.base}..main'), '1')
+        # Integration already contains the planned archive event. Recovery must
+        # reuse those exact bytes, not append a second one with a new timestamp.
+        snapshot = work.merge_board(self.root, 'main')
+        histories = {p: value for p, value in snapshot.items() if p.endswith('.history')}
+        self.assertTrue(histories)
         hook.unlink()
         self.run_work('merge', self.epic, '--recover')
         self.assertEqual(self.git('rev-list', '--count', f'{self.base}..main'), '2')
         self.assertEqual(set(work.archive_history(self.root, 'main')), {self.epic, self.task})
+        integration = work.merge_board(self.root, 'main^')
+        self.assertEqual({p: value for p, value in integration.items() if p.endswith('.history')}, histories)
+        for record in work.archive_history(self.root, 'main').values():
+            self.assertEqual(record['history'].count('\tarchived\t'), 1)
+
+    def test_followup_missing_base_archive_history_is_refused_without_writes(self):
+        self.prepare_epic()
+        self.run_work('merge', self.epic)
+        self.run_work('reopen', self.task)
+        self.approve(self.task)
+        self.run_work('review', self.epic)
+        self.run_work('done', self.epic, '--by', 'agent', '--evidence', 'Follow-up reviewed')
+        self.commit_queue(self.epic)
+        before = self.snapshot()
+        self.assertIn('divergent history', self.run_work('merge', self.epic, '--dry-run', ok=False))
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn('divergent history', self.run_work('merge', self.epic, ok=False))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_ancillary_validation_accepts_only_exact_owned_sidecar_paths(self):
+        self.approve(self.task)
+        self.approve(self.epic)
+        epic_path = work.records(self.root)[self.epic][0]
+        candidates = [
+            epic_path.parent / '.history' / 'arbitrary.txt',
+            epic_path.parent / '.history' / '.T-deadbeef.history',
+            epic_path.parent / 'wrong' / '.history' / f'.{self.task}.history',
+            epic_path.parent / '.history' / f'.{self.task}.history.extra',
+        ]
+        for unknown in candidates:
+            with self.subTest(path=unknown):
+                unknown.parent.mkdir(parents=True, exist_ok=True)
+                unknown.write_text('Not owned\n')
+                self.git('add', '.work')
+                before = self.snapshot()
+                self.assertIn('unknown ancillary', self.run_work('commit', self.epic, ok=False))
+                self.assertEqual(before, self.snapshot())
+                unknown.unlink()
+        self.commit_queue(self.epic)
+
+    def test_commit_refuses_leaf_sidecar_symlink_without_changing_target(self):
+        self.approve(self.task)
+        path, meta, _ = work.records(self.root)[self.task]
+        sidecar = work._sidecar_path(path, meta['kind'], self.task)
+        outside = self.root / 'preserve.txt'
+        outside.write_text('User data\n')
+        sidecar.unlink()
+        sidecar.symlink_to(outside)
+        self.git('add', '.')
+        before = self.snapshot()
+        self.assertIn('symlink', self.run_work('commit', self.task, ok=False))
+        self.assertEqual(before, self.snapshot())
+
+    def test_commit_migrates_legacy_log_in_same_recoverable_file_map(self):
+        self.approve(self.task)
+        path, meta, body = work.records(self.root)[self.task]
+        sidecar = work._sidecar_path(path, meta['kind'], self.task)
+        sidecar.unlink()
+        legacy = '## History\n\nold  unknown\trow\nold  unknown\trow\n\n'
+        work.write(path, meta, body + legacy + '## Handoff\n\nCurrent context.\n')
+        self.git('add', '.work')
+        before = {p.relative_to(self.root): p.read_bytes()
+                  for p in (self.root / '.work').rglob('*') if p.is_file()}
+        hook = self.root / '.git/hooks/pre-commit'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.run_work('commit', self.task, ok=False)
+        self.assertEqual(before, {p.relative_to(self.root): p.read_bytes()
+                                 for p in (self.root / '.work').rglob('*') if p.is_file()})
+        hook.unlink()
+        self.run_work('commit', self.task)
+        _, _, body = work.records(self.root)[self.task]
+        self.assertNotIn('## History', body)
+        self.assertIn('Current context.', body)
+        self.assertIn('Reviewed test fixture', body)
+        rows = sidecar.read_text().splitlines()
+        self.assertEqual(json.loads(rows[0].split('\t')[5]), legacy)
+        self.assertEqual(rows[1].split('\t')[2:5], ['committed', 'implemented', 'done'])
 
     def test_failed_integration_commit_can_retry(self):
         self.prepare_epic()

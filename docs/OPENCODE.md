@@ -35,7 +35,8 @@ Archive and integration remain terminal-only CLI verbs — `work commit` and
 ## Terminal workflows
 
 Run these directly in the toolkit checkout; in installed projects replace
-`./work` with `./.workkit/work`, or use `work` after PATH setup.
+`./work` with `./.workkit/work`, or use `work` after PATH setup. See
+[Installation](INSTALLATION.md) for PATH setup and optional Bash completion.
 
 | Workflow | Terminal command |
 | --- | --- |
