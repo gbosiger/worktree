@@ -76,31 +76,41 @@ documentation/design tasks. A read-only question or board listing is not executi
 3. Implement a bounded change. Run checks appropriate to its risk and scope;
    record commands, outcomes, and limitations. Update lasting documentation where
    needed. Check criteria only against evidence.
-4. Hand off into review, then stop by default, even when both implementer and
-   reviewer are `agent`. Do not begin the review, mark done, or start dependent
-   implementation in that run. Wait for an explicit review request so the user
-   can switch models/sessions first. Role assignment is not review authorization.
-   Skip this pause only if the user explicitly authorized the full
-   implementation -> review -> completion cycle for the selected work; an
-   implementation request, `reviewer: agent`, or generic "continue" is not that
-   authorization. Honor narrower instructions to stop at review.
-   Before pausing mid-work or handing off, update `## Handoff` in the ticket.
-   Record the result, paths or commands, actual checks, gaps, and next actor/action.
-   Replace stale directions. A new session must be able to resume from the
-   repository without a chat transcript or a temporary handoff file. Include
-   actual branch/worktree, selected and ancestor statuses, and any branch/setup
-   blocker, not just the child ticket's status. Keep active ancestors in WIP;
-   child review/completion does not accept or finish their parent. Stop
-   dependent work when the chosen reviewer must act. Do not impersonate a human
-   acceptance record. Reviewer identity in metadata is a convention, not security.
-5. When reviewing completed work, inspect the change and try the acceptance examples.
-   Record each blocking finding in the ticket with its location, observed result,
-   and expected behavior. Return it to WIP when a fix is needed. Complete only with legitimate reviewer
-   evidence and all children accepted. A resumed reviewer must read the actual
-   diff, ticket, and verification evidence rather than treating the implementer's
-   handoff or model change as proof of correctness. Changing models does not
-   change recorded ownership or fabricate an independent review. Reopen work
-   when criteria cease to hold.
+4. Update `## Handoff` in the ticket and hand WIP into review. Record the result,
+   paths or commands, actual checks, gaps, and next actor/action. Replace stale
+   directions. A new session must be able to resume from the repository without
+   a chat transcript or a temporary handoff file. Include actual branch/worktree,
+   selected and ancestor statuses, and any branch/setup blocker, not just the
+   child ticket's status. Keep active ancestors in WIP; child review/completion
+   does not accept or finish their parent.
+   After handoff, choose the next step from the reviewer and user instructions:
+   - Human reviewer (`reviewer: human` or otherwise human-owned review): stop
+     after handoff and wait for that human's explicit review request. Do not
+     review or mark done on their behalf. Role assignment is not review
+     authorization for a human-owned item.
+   - Agent reviewer (`reviewer: agent` or another non-human agent identity):
+     continue smoothly from implementation -> review without stopping for a
+     manual session or model switch. Do not pause unless the user asked to stop
+     at review / implement only, or a blocker or scope decision needs the user.
+     Prefer a fresh reviewer subagent with a self-contained review prompt when
+     the runtime supports subagents (optionally with a user-specified model);
+     otherwise run a separate review pass in the current session. Review must
+     still be a real inspection, not a rubber stamp of the implementer's summary.
+     Do not start sibling or dependent tickets unless the user asked for them.
+   Do not impersonate a human acceptance record. Reviewer identity in metadata
+   is a convention, not security.
+5. When reviewing (whether continuing directly after handoff or resuming a review
+   request), inspect the actual diff, ticket, and verification evidence and try
+   the acceptance examples rather than trusting the implementer's handoff or a
+   model change as proof of correctness. Record each blocking finding in the
+   ticket with its location, observed result, and expected behavior. Return to
+   WIP (`work start ID`), apply fixes, re-verify, and re-review for actionable
+   findings; stop and ask the user when findings change scope or lack a clear
+   resolution. Complete only with legitimate reviewer evidence, `--by` matching
+   the recorded agent `reviewer` verbatim, and all children/dependencies accepted.
+   Changing models does not change recorded ownership or fabricate a review.
+   Acceptance queues the ticket in `implemented`; stop there without committing
+   or pushing unless separately authorized. Reopen work when criteria cease to hold.
    Acceptance via `work done` queues the ticket in implemented. Do not remove it:
    explicit `work commit` moves it to retained done, and only post-integration
    cleanup by `work merge ID` removes completed records. Epic-to-group integration

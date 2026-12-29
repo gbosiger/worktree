@@ -367,17 +367,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('not a preparation loophole', prepare)
         self.assertIn('Do not make a ticket-linked commit on the wrong branch', commit)
 
-    def test_workflow_requires_review_pause_even_with_agent_roles(self):
+    def test_workflow_continues_agent_review_and_pauses_human_review(self):
         execute = (SOURCE / 'skills/work-execute/SKILL.md').read_text()
         lifecycle = (SOURCE / 'docs/LIFECYCLE.md').read_text()
         # This protects the written workflow; the CLI does not enforce the pause.
-        for required in ('stop by default, even when both implementer and',
-                         'reviewer are `agent`', 'Wait for an explicit review request',
-                         'Role assignment is not review authorization',
-                         'implementation -> review -> completion',
-                         'can switch models/sessions', 'actual\n   diff, ticket'):
+        self.assertNotIn('stop by default, even when both implementer', execute)
+        for required in ('Agent reviewer (`reviewer: agent`',
+                         'continue smoothly from implementation -> review',
+                         'Human reviewer (`reviewer: human`',
+                         'explicit review request',
+                         'stop\n     at review',
+                         'fresh reviewer subagent',
+                         'inspect the actual diff, ticket, and verification evidence',
+                         'matching\n   the recorded agent `reviewer`'):
             self.assertIn(required, execute)
-        self.assertIn('both implementer and reviewer are `agent`', lifecycle)
+        self.assertIn('both implementer and reviewer are agents', lifecycle)
+        self.assertIn('without pausing for a manual model/session switch', lifecycle)
+        self.assertIn('reviewer: human', lifecycle)
         self.assertIn('not a new metadata field or CLI-enforced approval', lifecycle)
 
     def test_fresh_install_has_only_ticket_creation_commands(self):

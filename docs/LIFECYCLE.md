@@ -117,13 +117,22 @@ return to WIP when needed. The reviewer can be another agent if agreed; separate
 human review is not universally mandatory. Never invent another person's review
 or accept on their behalf.
 
-Agent execution pauses after handing WIP work into review, even when
-both implementer and reviewer are `agent`. Role assignment is not authorization
-to self-review. Wait for an explicit review request, allowing the user to switch
-models/sessions; do not mark done or start dependent implementation meanwhile.
-Only an explicit request for the full implementation -> review -> completion
-cycle waives this default pause. A model switch alone does not perform a review:
-the reviewer still checks the actual diff, criteria, and verification evidence.
+When reviewer is human (`reviewer: human` or a human-owned review), execution
+pauses after handing WIP work into review: wait for an explicit review request
+from that reviewer, and never accept on their behalf. Role assignment is not
+review authorization for a human-owned item.
+
+When both implementer and reviewer are agents (`reviewer` is `agent` or another
+non-human agent identity), execution continues smoothly from `implementation ->
+review` without pausing for a manual model/session switch, unless the user asked
+to stop at review (implement only) or a blocker/scope decision needs the user.
+The review must be a genuine pass over the actual diff, criteria, and verification
+evidence — preferably in a fresh reviewer subagent session when supported —
+not a rubber stamp of the handoff. Return actionable findings to WIP, fix and
+re-review, and accept via `work done --by` matching the recorded agent reviewer
+only when the review passes. Stop at `implemented` without starting unrelated
+work, committing, or pushing unless separately authorized.
+
 The CLI's `--from-wip` opt-in is a human reviewer shortcut, not an agent
 auto-accept mechanism; an agent may only use it when explicitly directed by the
 user after the reviewer has actually checked the work.
