@@ -1,7 +1,7 @@
 # Worktree Tickets
 
 [![Tests](https://github.com/gbosiger/worktree/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/gbosiger/worktree/actions/workflows/tests.yml)
-[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)](https://github.com/gbosiger/worktree/releases)
+[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue)](https://github.com/gbosiger/worktree/releases)
 
 A minimalistic approach to structured work: **epics, stories, and tasks as
 editable Markdown in your repository**, with explicit human–agent handoffs.
@@ -123,4 +123,4 @@ python3 -m unittest discover -s tests -v
 This checkout already has a `.work/` board. See [contributing](CONTRIBUTING.md),
 [publishing](docs/PUBLISHING.md), and the [changelog](CHANGELOG.md).
 
-Version 0.1.0. [MIT licensed](LICENSE).
+Version 0.2.0. [MIT licensed](LICENSE).

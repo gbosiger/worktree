@@ -124,10 +124,15 @@ class PublishingTests(unittest.TestCase):
         for name in ('docs', 'skills', 'templates', 'commands', '.agents', '.opencode'):
             shutil.copytree(SOURCE / name, self.root / name, symlinks=True)
         shutil.copy2(SOURCE / '.work/tools/work.py', self.root / '.work/tools/work.py')
+        version = next(line.split("'")[1] for line in (SOURCE / '.work/tools/work.py').read_text().splitlines()
+                       if line.startswith("VERSION = '"))
+        tag = f'v{version}'
+        (self.root / 'CHANGELOG.md').write_text(
+            f'# Changelog\n\n## Unreleased\n\n## {version} - 2026-12-29\n\n- Real toolkit release\n')
         self.save()
-        self.tag()
-        self.prepare()
-        result = subprocess.run(['bash', str(SCRIPTS / 'smoke-release.sh'), 'v0.1.0',
+        self.tag(tag)
+        self.prepare(tag)
+        result = subprocess.run(['bash', str(SCRIPTS / 'smoke-release.sh'), tag,
                                  str(Path(self.temp.name) / 'assets')],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
