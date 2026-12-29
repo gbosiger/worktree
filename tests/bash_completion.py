@@ -23,6 +23,7 @@ def root_spellings(path):
 
 def readline_completions(exe, cwd, lines, env=None):
     """Send Tab, capture context/replies, then clear input; tuples set the cursor."""
+    Path('/tmp/opencode').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='work-readline-', dir='/tmp/opencode') as tmp:
         root = Path(tmp)
         script = subprocess.run([str(exe), 'completion', 'work'], cwd=cwd, env=env,
@@ -34,6 +35,7 @@ def readline_completions(exe, cwd, lines, env=None):
         binding = (f'printf "%s" "$READLINE_LINE" > {shlex.quote(str(capture))}; '
                    'READLINE_LINE=; READLINE_POINT=0; '
                    'printf "\\n__WORK_CAPTURED__\\n"')
+        binding_key = shlex.quote(r'"\C-x\C-e":' + binding)
         rc = root / 'bashrc'
         rc.write_text(f'''source {shlex.quote(str(root / 'completion.bash'))}
 PS1='__WORK_READY__> '
@@ -41,7 +43,7 @@ PS2='__WORK_CONTINUED__> '
 bind 'set editing-mode emacs'
 bind 'set enable-bracketed-paste off'
 bind '"\\C-i": complete'
-bind -x {shlex.quote('"\\C-x\\C-e":' + binding)}
+bind -x {binding_key}
 _capture_work() {{
     printf '%s\\0' "$COMP_CWORD" "$COMP_WORDBREAKS" "$COMP_LINE" "$COMP_POINT" "${{COMP_WORDS[@]}}" > {shlex.quote(str(tokens))}
     _work_complete
